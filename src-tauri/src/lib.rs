@@ -1,6 +1,7 @@
 mod demo;
 mod lrc;
 mod lyrics_client;
+mod media_linux;
 mod media_macos;
 mod media_windows;
 mod models;
@@ -9,8 +10,8 @@ mod storage;
 
 use demo::DemoPlayer;
 use models::{
-    unix_timestamp_ms, AppSettings, LyricsResult, PlatformCapabilities, PlaybackSource,
-    PlaybackState, SpotifyStatus,
+    unix_timestamp_ms, AppSettings, LyricsCandidate, LyricsResult, PlatformCapabilities,
+    PlaybackPlayState, PlaybackSource, PlaybackState, SpotifyStatus,
 };
 use reqwest::Client;
 use spotify::SpotifyService;
@@ -68,6 +69,7 @@ async fn fetch_lyrics(
     artist: String,
     album: Option<String>,
     duration_ms: Option<u64>,
+    force_refresh: Option<bool>,
 ) -> Result<LyricsResult, String> {
     Ok(lyrics_client::fetch_lyrics(
         &state.http,
@@ -76,8 +78,35 @@ async fn fetch_lyrics(
         &artist,
         album.as_deref(),
         duration_ms,
+        force_refresh.unwrap_or(false),
     )
     .await)
+}
+
+#[tauri::command]
+async fn search_lyrics(
+    state: State<'_, AppState>,
+    query: String,
+    duration_ms: Option<u64>,
+) -> Result<Vec<LyricsCandidate>, String> {
+    lyrics_client::search_lyrics_candidates(&state.http, &query, duration_ms).await
+}
+
+#[tauri::command]
+async fn apply_lyrics_candidate(
+    state: State<'_, AppState>,
+    track_title: String,
+    track_artist: String,
+    candidate: LyricsCandidate,
+) -> Result<LyricsResult, String> {
+    lyrics_client::apply_lyrics_candidate(
+        &state.http,
+        &state.storage,
+        &track_title,
+        &track_artist,
+        candidate,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -100,6 +129,7 @@ async fn save_settings(
     settings.particle_intensity = settings.particle_intensity.clamp(0.0, 2.0);
     settings.font_scale = settings.font_scale.clamp(0.6, 2.0);
     settings.spotify_client_id = settings.spotify_client_id.trim().to_string();
+    settings.lyric_offset_ms = settings.lyric_offset_ms.clamp(-5000, 5000);
 
     state.storage.save_settings(&settings)?;
     if let Ok(mut guard) = state.settings.write() {
@@ -151,28 +181,27 @@ async fn get_platform_capabilities(
     state: State<'_, AppState>,
 ) -> Result<PlatformCapabilities, String> {
     let os = std::env::consts::OS.to_string();
-    let gsmtc_supported = cfg!(target_os = "windows");
-    let apple_music_supported = cfg!(target_os = "windows") || cfg!(target_os = "macos");
+    let gsmtc_supported = cfg!(target_os = "windows") || cfg!(target_os = "linux") || cfg!(target_os = "macos");
+    let apple_music_supported =
+        cfg!(target_os = "windows") || cfg!(target_os = "macos") || cfg!(target_os = "linux");
 
     let mut limitations = vec![
-        "Spotify PKCE requires your own Spotify Developer App Client ID with redirect URI http://127.0.0.1:43821/callback.".to_string(),
-        "LRCLIB is community-maintained; obscure or brand-new tracks may return plain lyrics or no lyrics.".to_string(),
+        "Auto mode detects local Spotify, Apple Music, and browser playback automatically with zero sign-in.".to_string(),
+        "Spotify account login (PKCE OAuth) is optional and uses http://127.0.0.1:43821/callback.".to_string(),
+        "LRCLIB, LyricsPlus, Karalyr, and NetEase are queried automatically with word-sync priority; use Search Lyrics to re-match manually.".to_string(),
     ];
 
     if cfg!(target_os = "windows") {
         limitations.push(
-            "Windows GSMTC position updates lazily on some players; VERSE interpolates smoothly between polls.".to_string(),
-        );
-        limitations.push(
-            "Apple Music on Windows is detected via its Windows Media Session (GSMTC).".to_string(),
+            "Windows GSMTC detects Spotify, Apple Music, TIDAL, Chrome, Edge, Firefox, and VLC automatically; position updates are smoothly interpolated between polls.".to_string(),
         );
     } else if cfg!(target_os = "macos") {
         limitations.push(
-            "Apple Music on macOS is queried via Music.app when running; artwork thumbnails are not available via AppleScript.".to_string(),
+            "macOS queries Music.app and Spotify Desktop automatically via Automation; grant Automation permission when prompted.".to_string(),
         );
-    } else {
+    } else if cfg!(target_os = "linux") {
         limitations.push(
-            "System media detection (GSMTC) is only available on Windows; use Spotify Connect or Demo Mode on this OS.".to_string(),
+            "Linux detects Spotify, Cider/Apple Music, VLC, Rhythmbox, and browsers via MPRIS2 (playerctl or gdbus).".to_string(),
         );
     }
 
@@ -318,7 +347,13 @@ async fn query_system_media_platform() -> Option<PlaybackState> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(Some(pb)) = media_macos::get_apple_music_media().await {
+        if let Ok(Some(pb)) = media_macos::get_active_media().await {
+            return Some(pb);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(Some(pb)) = media_linux::get_active_media().await {
             return Some(pb);
         }
     }
@@ -338,6 +373,12 @@ async fn query_apple_music_platform() -> Option<PlaybackState> {
             return Some(pb);
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(Some(pb)) = media_linux::get_apple_music_media().await {
+            return Some(pb);
+        }
+    }
     None
 }
 
@@ -352,12 +393,14 @@ fn idle_playback_state(
     PlaybackState {
         source,
         is_playing: false,
+        playback_status: PlaybackPlayState::Idle,
         track_id: format!("idle:{source:?}"),
         title: title.to_string(),
         artist: artist.to_string(),
         album: None,
         duration_ms: 0,
         position_ms: 0,
+        sample_age_ms: 0,
         artwork_url: None,
         artwork_base64: None,
         timestamp_unix_ms: unix_timestamp_ms(),
@@ -415,6 +458,8 @@ pub fn run() {
             control_demo_playback,
             set_playback_source,
             fetch_lyrics,
+            search_lyrics,
+            apply_lyrics_candidate,
             get_settings,
             save_settings,
             get_spotify_status,

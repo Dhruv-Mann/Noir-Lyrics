@@ -1,4 +1,7 @@
-use crate::models::{unix_timestamp_ms, unix_timestamp_secs, PlaybackSource, PlaybackState, SpotifyStatus};
+use crate::models::{
+    unix_timestamp_ms, unix_timestamp_secs, PlaybackPlayState, PlaybackSource, PlaybackState,
+    SpotifyStatus,
+};
 use crate::storage::{SpotifyTokens, Storage};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
@@ -73,11 +76,22 @@ struct CachedSpotifyPoll {
     state: Option<PlaybackState>,
 }
 
+struct SpotifyTimelineGuard {
+    track_id: String,
+    last_raw_ms: u64,
+    last_pos_ms: u64,
+    observed_at: Instant,
+    was_playing: bool,
+    regression_streak: u8,
+}
+
 /// Manages Spotify PKCE OAuth authorization, token refresh, and playback polling.
 pub struct SpotifyService {
     last_error: Mutex<Option<String>>,
     last_poll: Mutex<Option<CachedSpotifyPoll>>,
+    timeline_guard: Mutex<Option<SpotifyTimelineGuard>>,
     cached_tokens: Mutex<Option<Option<SpotifyTokens>>>,
+    active_auth_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl SpotifyService {
@@ -85,7 +99,9 @@ impl SpotifyService {
         Self {
             last_error: Mutex::new(None),
             last_poll: Mutex::new(None),
+            timeline_guard: Mutex::new(None),
             cached_tokens: Mutex::new(None),
+            active_auth_task: Mutex::new(None),
         }
     }
 
@@ -160,6 +176,13 @@ impl SpotifyService {
         settings.spotify_client_id = trimmed_id.clone();
         storage.save_settings(&settings)?;
 
+        // Abort any previous pending OAuth listener so 127.0.0.1:43821 is freed immediately.
+        if let Ok(mut guard) = self.active_auth_task.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+        }
+
         let listener = TcpListener::bind(SPOTIFY_BIND_ADDR).await.map_err(|e| {
             format!(
                 "Could not bind OAuth callback port {SPOTIFY_BIND_ADDR}: {e}. Close any previous Spotify login window and try again."
@@ -177,7 +200,7 @@ impl SpotifyService {
         let app_handle = app.clone();
         let storage_ref = Arc::clone(&storage);
         let client_id_for_task = trimmed_id.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let outcome = tokio::time::timeout(
                 Duration::from_secs(180),
                 handle_oauth_callback(
@@ -207,9 +230,16 @@ impl SpotifyService {
                 }
             }
 
+            if let Ok(mut guard) = service.active_auth_task.lock() {
+                *guard = None;
+            }
             let updated_status = service.status_for_client(&storage_ref, &client_id_for_task);
             let _ = app_handle.emit("spotify-status-changed", updated_status);
         });
+
+        if let Ok(mut guard) = self.active_auth_task.lock() {
+            *guard = Some(handle.abort_handle());
+        }
 
         // Open browser using tauri-plugin-opener.
         app.opener()
@@ -228,10 +258,10 @@ impl SpotifyService {
         client_id: &str,
         demo_track_count: usize,
     ) -> Result<Option<PlaybackState>, String> {
-        // Return fresh cached poll (< 900ms old) with interpolated position to respect rate limits.
+        // Return fresh cached poll (< 450ms old) with local elapsed interpolation to stay well under rate limits.
         if let Ok(guard) = self.last_poll.lock() {
             if let Some(cached) = guard.as_ref() {
-                if cached.fetched_at.elapsed() < Duration::from_millis(900) {
+                if cached.fetched_at.elapsed() < Duration::from_millis(450) {
                     return Ok(cached.state.as_ref().map(|st| {
                         let mut interpolated = st.clone();
                         if interpolated.is_playing {
@@ -241,6 +271,7 @@ impl SpotifyService {
                                 .saturating_add(elapsed)
                                 .min(interpolated.duration_ms.max(interpolated.position_ms));
                             interpolated.timestamp_unix_ms = unix_timestamp_ms();
+                            interpolated.sample_age_ms = 0;
                         }
                         interpolated
                     }));
@@ -273,6 +304,7 @@ impl SpotifyService {
             };
         }
 
+        let req_started = Instant::now();
         let mut resp = http
             .get(SPOTIFY_CURRENTLY_PLAYING_URL)
             .bearer_auth(&tokens.access_token)
@@ -304,7 +336,7 @@ impl SpotifyService {
         }
 
         let status_code = resp.status().as_u16();
-        let next_state = if status_code == 204 {
+        let mut next_state = if status_code == 204 {
             self.set_error(None);
             None
         } else if resp.status().is_success() {
@@ -321,9 +353,70 @@ impl SpotifyService {
             return Err(msg);
         };
 
+        // Compensate for half of Spotify API HTTP round-trip latency and guard against backward API jitter.
+        let now_instant = Instant::now();
+        let rtt_half_ms = (req_started.elapsed().as_millis() as u64) / 2;
+        if let Some(ref mut pb) = next_state {
+            let raw_server_pos = pb.position_ms;
+            if pb.is_playing && rtt_half_ms > 0 {
+                pb.position_ms = pb
+                    .position_ms
+                    .saturating_add(rtt_half_ms)
+                    .min(pb.duration_ms.max(pb.position_ms));
+            }
+            if let Ok(mut tg) = self.timeline_guard.lock() {
+                let mut streak = 0u8;
+                let guarded_pos = match tg.as_ref() {
+                    Some(prev) if prev.track_id == pb.track_id && prev.was_playing && pb.is_playing => {
+                        let expected = prev
+                            .last_pos_ms
+                            .saturating_add(now_instant.saturating_duration_since(prev.observed_at).as_millis() as u64);
+                        let is_real_backward_seek =
+                            raw_server_pos.saturating_add(2200) < prev.last_raw_ms;
+                        if is_real_backward_seek {
+                            eprintln!(
+                                "[VERSE][SYNC][spotify] Explicit backward seek on '{}': {expected}ms -> {}ms",
+                                pb.track_id, pb.position_ms
+                            );
+                            pb.position_ms
+                        } else if pb.position_ms < expected {
+                            let regression = expected.saturating_sub(pb.position_ms);
+                            streak = prev.regression_streak.saturating_add(1);
+                            if regression >= 150 {
+                                eprintln!(
+                                    "[VERSE][SYNC][spotify] Blocked backward regression on '{}': -{regression}ms (expected={expected}ms, api={}ms, streak={streak})",
+                                    pb.track_id, pb.position_ms
+                                );
+                            }
+                            if streak >= 3 && expected > 4500 {
+                                prev.last_pos_ms
+                            } else {
+                                expected.max(prev.last_pos_ms)
+                            }
+                        } else {
+                            pb.position_ms
+                        }
+                    }
+                    _ => pb.position_ms,
+                };
+                pb.position_ms = guarded_pos.min(pb.duration_ms.max(guarded_pos));
+                *tg = Some(SpotifyTimelineGuard {
+                    track_id: pb.track_id.clone(),
+                    last_raw_ms: raw_server_pos,
+                    last_pos_ms: pb.position_ms,
+                    observed_at: now_instant,
+                    was_playing: pb.is_playing,
+                    regression_streak: streak,
+                });
+            }
+            pb.sample_age_ms = 0;
+        } else if let Ok(mut tg) = self.timeline_guard.lock() {
+            *tg = None;
+        }
+
         if let Ok(mut guard) = self.last_poll.lock() {
             *guard = Some(CachedSpotifyPoll {
-                fetched_at: Instant::now(),
+                fetched_at: now_instant,
                 state: next_state.clone(),
             });
         }
@@ -385,12 +478,18 @@ fn map_spotify_response(
     Some(PlaybackState {
         source: PlaybackSource::Spotify,
         is_playing,
+        playback_status: if is_playing {
+            PlaybackPlayState::Playing
+        } else {
+            PlaybackPlayState::Paused
+        },
         track_id,
         title,
         artist,
         album,
         duration_ms,
         position_ms,
+        sample_age_ms: 0,
         artwork_url,
         artwork_base64: None,
         timestamp_unix_ms: unix_timestamp_ms(),

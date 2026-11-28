@@ -1,8 +1,9 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { Disc3, Music2, RefreshCw, Sparkles } from "lucide-react";
+import { Disc3, Music2, RefreshCw, Search, Sparkles } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { DesktopContextMenu } from "./components/DesktopContextMenu";
 import { DynamicBackdrop } from "./components/DynamicBackdrop";
+import { LyricsSearchModal } from "./components/LyricsSearchModal";
 import { NowPlayingDock } from "./components/NowPlayingDock";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TitleBar } from "./components/TitleBar";
@@ -42,6 +43,8 @@ export function App() {
   const {
     playback,
     positionMs,
+    syncedPositionMs,
+    playbackClockRef,
     lyrics,
     lyricsLoading,
     settings,
@@ -60,6 +63,7 @@ export function App() {
     osReducedMotion,
     effectiveReducedMotion,
     updateSettings,
+    adjustLyricOffset,
     setVisualMode,
     toggleTheme,
     toggleAlwaysOnTop,
@@ -70,12 +74,14 @@ export function App() {
     connectSpotify,
     disconnectSpotifyAuth,
     retryLyrics,
+    selectLyricsCandidate,
     wakeChrome,
   } = session;
 
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(
     null
   );
+  const [lyricsSearchOpen, setLyricsSearchOpen] = useState(false);
 
   const isLight = resolvedTheme === "light";
   const idleTrack = isIdlePlayback(playback);
@@ -89,9 +95,9 @@ export function App() {
     if (!lyrics || lyrics.status !== "synced" || lyrics.syncedLines.length === 0) {
       return "";
     }
-    const idx = findActiveLineIndex(lyrics.syncedLines, positionMs);
+    const idx = findActiveLineIndex(lyrics.syncedLines, syncedPositionMs);
     return idx >= 0 ? lyrics.syncedLines[idx].text : "";
-  }, [lyrics, positionMs]);
+  }, [lyrics, syncedPositionMs]);
 
   const handleStageContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
@@ -113,7 +119,8 @@ export function App() {
     return (
       <NeuralConstellationMode
         playback={playback}
-        positionMs={positionMs}
+        positionMs={syncedPositionMs}
+        playbackClockRef={playbackClockRef}
         lyrics={lyrics}
         palette={palette}
         settings={settings}
@@ -231,8 +238,18 @@ export function App() {
       return (
         <div className="flex h-full w-full flex-col items-center justify-center px-6 sm:px-14">
           <div className="mask-fade-soft verse-scroll h-full w-full max-w-2xl overflow-y-auto py-28 text-center">
-            <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-current/12 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.2em] opacity-60">
-              Plain Lyrics · Unsynced
+            <div className="mb-6 flex flex-wrap items-center justify-center gap-2">
+              <div className="inline-flex items-center gap-2 rounded-full border border-current/12 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.2em] opacity-60">
+                Plain Lyrics · Unsynced ({lyrics.sourceName})
+              </div>
+              <button
+                type="button"
+                onClick={() => setLyricsSearchOpen(true)}
+                className="inline-flex items-center gap-1 rounded-full border border-purple-400/30 bg-purple-500/15 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-purple-200 transition hover:bg-purple-500/25"
+              >
+                <Search className="h-3 w-3" />
+                Find Synced Match
+              </button>
             </div>
             <div
               className="font-display space-y-4 font-medium leading-relaxed"
@@ -301,14 +318,22 @@ export function App() {
           <p className="mt-3 max-w-md text-xs opacity-50">{lyrics.message}</p>
         )}
 
-        <div className="mt-7 flex items-center gap-3">
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => setLyricsSearchOpen(true)}
+            className="flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200"
+          >
+            <Search className="h-3.5 w-3.5" />
+            Search Lyrics
+          </button>
           <button
             type="button"
             onClick={retryLyrics}
             className="flex items-center gap-1.5 rounded-full border border-current/15 px-4 py-2 text-xs font-medium opacity-80 transition hover:opacity-100"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Retry Lookup
+            Retry Multi-Source
           </button>
           {playback.source !== "demo" && (
             <button
@@ -379,7 +404,20 @@ export function App() {
         isIdle={isIdle}
         compactMode={settings.compactMode}
         settingsOpen={settingsOpen}
+        preferSource={settings.preferSource}
+        lyricOffsetMs={settings.lyricOffsetMs}
+        onAdjustLyricOffset={adjustLyricOffset}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenLyricsSearch={() => setLyricsSearchOpen(true)}
         onDemoControl={(action, valueMs) => void demoControl(action, valueMs)}
+      />
+
+      <LyricsSearchModal
+        open={lyricsSearchOpen}
+        playback={playback}
+        currentSourceName={lyrics?.sourceName}
+        onClose={() => setLyricsSearchOpen(false)}
+        onSelectCandidate={selectLyricsCandidate}
       />
 
       <DesktopContextMenu

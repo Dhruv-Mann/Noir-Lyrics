@@ -1,6 +1,7 @@
 use crate::lrc;
 use crate::models::{
-    unix_timestamp_ms, LyricsResult, LyricsStatus, PlaybackSource, PlaybackState, SharedStr,
+    unix_timestamp_ms, LyricsResult, LyricsStatus, PlaybackPlayState, PlaybackSource,
+    PlaybackState, SharedStr,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::sync::Mutex;
@@ -167,11 +168,20 @@ impl DemoPlayer {
         DEMO_TRACKS.len()
     }
 
-    /// Returns the current wall-clock Demo `PlaybackState`, advancing tracks automatically at track end.
+    /// Returns the current wall-clock Demo `PlaybackState` without resetting `started_at`,
+    /// avoiding sub-millisecond truncation drift over long sessions.
     pub fn current_state(&self) -> PlaybackState {
         let mut clock = self.clock.lock().expect("DemoPlayer clock lock poisoned");
-        Self::sync_clock(&mut clock);
-        self.build_state(&clock)
+        let (track_index, pos) = Self::peek_position(&clock);
+        if track_index != clock.track_index {
+            // Track wrapped around automatically at track end; re-anchor once cleanly.
+            clock.track_index = track_index;
+            clock.base_position_ms = pos;
+            if clock.is_playing {
+                clock.started_at = Some(Instant::now());
+            }
+        }
+        self.build_state_at(&clock, pos)
     }
 
     /// Applies a playback control action (`toggle`, `play`, `pause`, `seek`, `next`, `prev`, `select`).
@@ -259,38 +269,61 @@ impl DemoPlayer {
         Ok(self.build_state(&clock))
     }
 
+    fn peek_position(clock: &DemoClock) -> (usize, u64) {
+        if !clock.is_playing {
+            return (clock.track_index, clock.base_position_ms);
+        }
+        let Some(started) = clock.started_at else {
+            return (clock.track_index, clock.base_position_ms);
+        };
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        let mut idx = clock.track_index;
+        let mut pos = clock.base_position_ms.saturating_add(elapsed);
+
+        while pos >= DEMO_TRACKS[idx].duration_ms {
+            pos -= DEMO_TRACKS[idx].duration_ms;
+            idx = (idx + 1) % DEMO_TRACKS.len();
+        }
+        (idx, pos)
+    }
+
     fn sync_clock(clock: &mut DemoClock) {
         if !clock.is_playing {
             return;
         }
-        let Some(started) = clock.started_at else {
+        if clock.started_at.is_none() {
             clock.started_at = Some(Instant::now());
             return;
-        };
-
-        let elapsed = started.elapsed().as_millis() as u64;
-        let mut pos = clock.base_position_ms.saturating_add(elapsed);
-
-        while pos >= DEMO_TRACKS[clock.track_index].duration_ms {
-            pos -= DEMO_TRACKS[clock.track_index].duration_ms;
-            clock.track_index = (clock.track_index + 1) % DEMO_TRACKS.len();
         }
 
+        let (idx, pos) = Self::peek_position(clock);
+        clock.track_index = idx;
         clock.base_position_ms = pos;
         clock.started_at = Some(Instant::now());
     }
 
     fn build_state(&self, clock: &DemoClock) -> PlaybackState {
+        self.build_state_at(clock, clock.base_position_ms)
+    }
+
+    fn build_state_at(&self, clock: &DemoClock, position_ms: u64) -> PlaybackState {
         let track = &DEMO_TRACKS[clock.track_index];
         PlaybackState {
             source: PlaybackSource::Demo,
             is_playing: clock.is_playing,
+            playback_status: if clock.is_playing {
+                PlaybackPlayState::Playing
+            } else {
+                PlaybackPlayState::Paused
+            },
             track_id: track.id.to_string(),
             title: track.title.to_string(),
             artist: track.artist.to_string(),
             album: Some(track.album.to_string()),
             duration_ms: track.duration_ms,
-            position_ms: clock.base_position_ms,
+            position_ms,
+            sample_age_ms: 0,
             artwork_url: None,
             artwork_base64: Some(self.artworks[clock.track_index].clone()),
             timestamp_unix_ms: unix_timestamp_ms(),
@@ -398,5 +431,14 @@ mod tests {
         assert_eq!(selected.demo_track_index, Some(2));
         assert_eq!(selected.title, "Static After Rain");
         assert!(selected.is_playing);
+    }
+
+    #[test]
+    fn repeated_state_reads_never_regress_or_reset_clock_anchor() {
+        let player = DemoPlayer::new();
+        let first = player.current_state();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let second = player.current_state();
+        assert!(second.position_ms >= first.position_ms + 8);
     }
 }

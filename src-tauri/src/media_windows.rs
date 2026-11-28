@@ -1,4 +1,6 @@
 use crate::models::PlaybackState;
+#[cfg(any(target_os = "windows", test))]
+use std::time::Instant;
 
 /// Returns `true` if a Windows GSMTC `SourceAppUserModelId` belongs to Apple Music.
 pub fn is_apple_music_app_id(app_id: &str) -> bool {
@@ -6,12 +8,127 @@ pub fn is_apple_music_app_id(app_id: &str) -> bool {
     lower.contains("applemusic") || lower.contains("apple.music")
 }
 
+#[cfg(any(target_os = "windows", test))]
+struct TimelineTracker {
+    track_id: String,
+    raw_pos_ms: u64,
+    last_pos_ms: u64,
+    observed_at: Instant,
+    was_playing: bool,
+    regression_streak: u8,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_timeline_position(
+    tracker: &mut Option<TimelineTracker>,
+    track_id: &str,
+    is_playing: bool,
+    raw_pos_ms: u64,
+    end_ms: u64,
+    winrt_delta_ms: Option<u64>,
+    now: Instant,
+) -> u64 {
+    let clamp_end = |pos: u64| if end_ms > 0 { pos.min(end_ms) } else { pos };
+    let winrt_pos = winrt_delta_ms
+        .filter(|&d| d < 3_600_000)
+        .map(|d| raw_pos_ms.saturating_add(d));
+
+    if !is_playing {
+        // When buffering (`Changing`) or pausing, preserve monotonic position if raw_pos_ms snapped to 0 transiently mid-track unless paused explicitly at 0.
+        let pos = clamp_end(raw_pos_ms);
+        *tracker = Some(TimelineTracker {
+            track_id: track_id.to_string(),
+            raw_pos_ms,
+            last_pos_ms: pos,
+            observed_at: now,
+            was_playing: false,
+            regression_streak: 0,
+        });
+        return pos;
+    }
+
+    let mut next_streak = 0u8;
+    let pos = match tracker.as_ref() {
+        Some(prev) if prev.track_id == track_id => {
+            let prev_est = if prev.was_playing {
+                prev.last_pos_ms
+                    .saturating_add(now.saturating_duration_since(prev.observed_at).as_millis() as u64)
+            } else {
+                prev.last_pos_ms
+            };
+
+            let candidate = winrt_pos.unwrap_or_else(|| {
+                if prev.was_playing {
+                    prev_est.max(raw_pos_ms)
+                } else {
+                    raw_pos_ms
+                }
+            });
+
+            if !prev.was_playing {
+                // Resuming from pause or buffering: adopt authoritative player position cleanly.
+                candidate
+            } else {
+                // Real mid-song restart or explicit backward scrub (>= 1.8s raw jump).
+                let is_real_backward_seek = raw_pos_ms.saturating_add(1800) < prev.raw_pos_ms
+                    || (prev.last_pos_ms > 4500
+                        && candidate.saturating_add(2400) < prev_est
+                        && raw_pos_ms < prev.raw_pos_ms);
+
+                // Real forward seek.
+                let is_real_forward_seek = raw_pos_ms > prev_est.saturating_add(1200);
+
+                if is_real_backward_seek {
+                    eprintln!(
+                        "[VERSE][SYNC][media_windows] Explicit backward seek on '{track_id}': {prev_est}ms -> {candidate}ms (raw {}ms -> {raw_pos_ms}ms)",
+                        prev.raw_pos_ms
+                    );
+                    candidate
+                } else if is_real_forward_seek {
+                    candidate
+                } else if candidate < prev_est {
+                    let regression_ms = prev_est.saturating_sub(candidate);
+                    next_streak = prev.regression_streak.saturating_add(1);
+                    if regression_ms >= 120 {
+                        eprintln!(
+                            "[VERSE][SYNC][media_windows] Blocked backward regression on '{track_id}': -{regression_ms}ms (prev_est={prev_est}ms, candidate={candidate}ms, raw={raw_pos_ms}ms, streak={next_streak})"
+                        );
+                    }
+                    // Strictly monotonic during continuous playback: never emit < prev.last_pos_ms.
+                    // If >= 4 consecutive polls show WinRT genuinely behind, hold at prev.last_pos_ms
+                    // so audio catches up smoothly instead of drifting ahead or jumping backward.
+                    if next_streak >= 4 && prev_est > 4500 {
+                        prev.last_pos_ms
+                    } else {
+                        prev_est.max(prev.last_pos_ms)
+                    }
+                } else {
+                    candidate
+                }
+            }
+        }
+        _ => winrt_pos.unwrap_or(raw_pos_ms),
+    };
+
+    let clamped = clamp_end(pos);
+    *tracker = Some(TimelineTracker {
+        track_id: track_id.to_string(),
+        raw_pos_ms,
+        last_pos_ms: clamped,
+        observed_at: now,
+        was_playing: true,
+        regression_streak: next_streak,
+    });
+    clamped
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::is_apple_music_app_id;
-    use crate::models::{unix_timestamp_ms, PlaybackSource, PlaybackState, SharedStr};
+    use super::{is_apple_music_app_id, resolve_timeline_position, TimelineTracker};
+    use crate::models::{unix_timestamp_ms, PlaybackPlayState, PlaybackSource, PlaybackState, SharedStr};
     use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
     use std::sync::Mutex;
+    use std::time::Instant;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
@@ -28,6 +145,7 @@ mod imp {
     }
 
     static ARTWORK_CACHE: Mutex<Vec<ArtworkCacheEntry>> = Mutex::new(Vec::new());
+    static TIMELINE_TRACKER: Mutex<Option<TimelineTracker>> = Mutex::new(None);
 
     const MAX_ARTWORK_CACHE_ENTRIES: usize = 24;
     const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
@@ -48,9 +166,19 @@ mod imp {
         let selected_session = if apple_music_only {
             find_apple_music_session(&manager)?
         } else {
-            match manager.GetCurrentSession() {
-                Ok(session) => Some(session),
-                Err(_) => find_any_active_session(&manager)?,
+            let current = manager.GetCurrentSession().ok();
+            let current_playing = current
+                .as_ref()
+                .and_then(|s| s.GetPlaybackInfo().ok())
+                .and_then(|p| p.PlaybackStatus().ok())
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+
+            if current_playing {
+                current
+            } else {
+                // Prefer any actively Playing session (e.g. Spotify/Apple Music) over a paused browser tab.
+                find_any_active_session(&manager, true)?.or(current)
             }
         };
 
@@ -99,11 +227,14 @@ mod imp {
 
     fn find_any_active_session(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
+        playing_only: bool,
     ) -> Result<Option<GlobalSystemMediaTransportControlsSession>, String> {
         let Ok(sessions) = manager.GetSessions() else {
             return Ok(None);
         };
         let count = sessions.Size().unwrap_or(0);
+        let mut fallback_playing: Option<GlobalSystemMediaTransportControlsSession> = None;
+
         for i in 0..count {
             let Ok(session) = sessions.GetAt(i) else {
                 continue;
@@ -114,8 +245,23 @@ mod imp {
                 .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                 .unwrap_or(false);
             if is_playing {
-                return Ok(Some(session));
+                let app_id = session
+                    .SourceAppUserModelId()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if app_id.contains("spotify")
+                    || is_apple_music_app_id(&app_id)
+                    || app_id.contains("tidal")
+                {
+                    return Ok(Some(session));
+                }
+                if fallback_playing.is_none() {
+                    fallback_playing = Some(session);
+                }
             }
+        }
+        if fallback_playing.is_some() || playing_only {
+            return Ok(fallback_playing);
         }
         Ok(sessions.GetAt(0).ok())
     }
@@ -140,7 +286,16 @@ mod imp {
             return Ok(None);
         }
 
-        let is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let playback_status = match status {
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing => {
+                PlaybackPlayState::Playing
+            }
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing => {
+                PlaybackPlayState::Buffering
+            }
+            _ => PlaybackPlayState::Paused,
+        };
+        let is_playing = playback_status == PlaybackPlayState::Playing;
 
         let props = match session.TryGetMediaPropertiesAsync() {
             Ok(op) => match op.get() {
@@ -189,7 +344,14 @@ mod imp {
             (PlaybackSource::SystemMedia, friendly_app, Some(msg))
         };
 
-        let (duration_ms, position_ms) = read_timeline(session, is_playing);
+        let track_id = format!(
+            "{}:{}:{}",
+            if is_apple_music { "apple-music" } else { "gsmtc" },
+            title.to_ascii_lowercase(),
+            artist.to_ascii_lowercase()
+        );
+        let timeline_sampled_at = Instant::now();
+        let (duration_ms, position_ms) = read_timeline(session, &track_id, is_playing);
 
         let artwork_base64 = read_cached_or_fresh_thumbnail(
             &title,
@@ -197,22 +359,19 @@ mod imp {
             album.as_deref().unwrap_or(""),
             &props,
         );
-        let track_id = format!(
-            "{}:{}:{}",
-            if is_apple_music { "apple-music" } else { "gsmtc" },
-            title.to_ascii_lowercase(),
-            artist.to_ascii_lowercase()
-        );
+        let sample_age_ms = timeline_sampled_at.elapsed().as_millis() as u64;
 
         Ok(Some(PlaybackState {
             source,
             is_playing,
+            playback_status,
             track_id,
             title,
             artist,
             album,
             duration_ms,
             position_ms,
+            sample_age_ms,
             artwork_url: None,
             artwork_base64,
             timestamp_unix_ms: unix_timestamp_ms(),
@@ -223,7 +382,11 @@ mod imp {
         }))
     }
 
-    fn read_timeline(session: &GlobalSystemMediaTransportControlsSession, is_playing: bool) -> (u64, u64) {
+    fn read_timeline(
+        session: &GlobalSystemMediaTransportControlsSession,
+        track_id: &str,
+        is_playing: bool,
+    ) -> (u64, u64) {
         let Ok(timeline) = session.GetTimelineProperties() else {
             return (0, 0);
         };
@@ -237,27 +400,36 @@ mod imp {
             .map(|t| (t.Duration / 10_000).max(0) as u64)
             .unwrap_or(0);
 
-        let mut pos_ms = raw_pos_ms;
-
-        if is_playing {
-            if let Ok(last_updated) = timeline.LastUpdatedTime() {
-                if last_updated.UniversalTime > 0 {
-                    let now_100ns = (unix_timestamp_ms() as i64)
-                        .saturating_mul(10_000)
-                        .saturating_add(WINDOWS_TO_UNIX_EPOCH_100NS);
-                    if now_100ns > last_updated.UniversalTime {
-                        let delta_ms = ((now_100ns - last_updated.UniversalTime) / 10_000) as u64;
-                        if delta_ms < 3_600_000 {
-                            pos_ms = raw_pos_ms.saturating_add(delta_ms);
-                        }
-                    }
+        let winrt_delta_ms = timeline.LastUpdatedTime().ok().and_then(|last_updated| {
+            if last_updated.UniversalTime <= 0 {
+                return None;
+            }
+            let now_100ns = (unix_timestamp_ms() as i64)
+                .saturating_mul(10_000)
+                .saturating_add(WINDOWS_TO_UNIX_EPOCH_100NS);
+            if now_100ns > last_updated.UniversalTime {
+                let delta_ms = ((now_100ns - last_updated.UniversalTime) / 10_000) as u64;
+                if delta_ms < 3_600_000 {
+                    return Some(delta_ms);
                 }
             }
-        }
+            None
+        });
 
-        if end_ms > 0 {
-            pos_ms = pos_ms.min(end_ms);
-        }
+        let pos_ms = if let Ok(mut guard) = TIMELINE_TRACKER.lock() {
+            resolve_timeline_position(
+                &mut guard,
+                track_id,
+                is_playing,
+                raw_pos_ms,
+                end_ms,
+                winrt_delta_ms,
+                Instant::now(),
+            )
+        } else {
+            let fallback = raw_pos_ms.saturating_add(winrt_delta_ms.unwrap_or(0));
+            if end_ms > 0 { fallback.min(end_ms) } else { fallback }
+        };
 
         (end_ms, pos_ms)
     }
@@ -401,6 +573,7 @@ pub async fn get_apple_music_media() -> Result<Option<PlaybackState>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn detects_apple_music_app_ids() {
@@ -409,5 +582,98 @@ mod tests {
         assert!(is_apple_music_app_id("com.apple.music"));
         assert!(!is_apple_music_app_id("Spotify.exe"));
         assert!(!is_apple_music_app_id("MSEdge"));
+    }
+
+    #[test]
+    fn startup_heartbeat_does_not_reset_first_second_back_to_zero() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        // Track begins at 0ms
+        let p0 = resolve_timeline_position(&mut tracker, "track-a", true, 0, 200_000, Some(0), t0);
+        assert_eq!(p0, 0);
+
+        // 1000ms later, player emits Position=0 + LastUpdatedTime=NOW (winrt_delta=0)
+        let p1 = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            true,
+            0,
+            200_000,
+            Some(0),
+            t0 + Duration::from_millis(1000),
+        );
+        assert_eq!(p1, 1000);
+    }
+
+    #[test]
+    fn real_mid_song_restart_snaps_back_to_zero_immediately() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        let p0 = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            true,
+            90_000,
+            200_000,
+            Some(0),
+            t0,
+        );
+        assert_eq!(p0, 90_000);
+
+        let p1 = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            true,
+            0,
+            200_000,
+            Some(0),
+            t0 + Duration::from_millis(250),
+        );
+        assert_eq!(p1, 0);
+    }
+
+    #[test]
+    fn mid_song_half_second_regression_is_strictly_monotonic() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        let p0 = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            true,
+            42_000,
+            200_000,
+            Some(0),
+            t0,
+        );
+        assert_eq!(p0, 42_000);
+
+        // 500ms later WinRT emits quantized raw_pos=42_000, delta=0 (regression of -500ms)
+        let p1 = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            true,
+            42_000,
+            200_000,
+            Some(0),
+            t0 + Duration::from_millis(500),
+        );
+        assert!(p1 >= 42_500, "Must advance monotonically past {p0}, got {p1}");
+
+        // Multiple consecutive stale polls hold safely without ever moving backwards
+        for step in 2..=6 {
+            let pn = resolve_timeline_position(
+                &mut tracker,
+                "track-a",
+                true,
+                42_000,
+                200_000,
+                Some(0),
+                t0 + Duration::from_millis(step * 250),
+            );
+            assert!(pn >= p1, "Timeline moved backward at step {step}: {pn} < {p1}");
+        }
     }
 }

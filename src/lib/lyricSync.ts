@@ -1,4 +1,19 @@
-import type { LyricLine, LyricWord } from "../types/verse";
+import type { LyricLine, LyricWord, PlaybackClock } from "../types/verse";
+
+/**
+ * Samples the continuous monotonic audio playback clock (in ms) without Date.now() or React render lag.
+ */
+export function samplePlaybackClockMs(
+  clock: PlaybackClock,
+  nowPerf = typeof performance !== "undefined" ? performance.now() : 0
+): number {
+  if (!clock.isPlaying || clock.status !== "playing") {
+    return Math.max(0, clock.basePosMs);
+  }
+  const elapsed = Math.max(0, nowPerf - clock.anchorPerfMs);
+  const raw = clock.basePosMs + elapsed;
+  return clock.durationMs > 0 ? Math.min(clock.durationMs, raw) : raw;
+}
 
 /**
  * Returns the active line index for a given playback position (in ms).
@@ -89,12 +104,14 @@ export function getResolvedLineWords(line: LyricLine, nextLineTimeMs?: number): 
   if (line.words.length > 0) return line.words;
   const tokens = line.text.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [];
-  const lineEnd =
+  const rawLineEnd =
     line.endMs > line.timeMs
       ? line.endMs
       : nextLineTimeMs && nextLineTimeMs > line.timeMs
       ? Math.max(line.timeMs + 900, nextLineTimeMs - 120)
       : line.timeMs + 3600;
+  const estSungSpan = Math.min(5500, Math.max(1600, tokens.length * 520));
+  const lineEnd = Math.min(rawLineEnd, line.timeMs + estSungSpan);
   const span = Math.max(600, lineEnd - line.timeMs);
   const totalChars = tokens.reduce((acc, t) => acc + Math.max(2, t.length), 0);
   let cursor = line.timeMs;

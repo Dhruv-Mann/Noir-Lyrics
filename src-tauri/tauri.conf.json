@@ -28,7 +28,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob: https://i.scdn.co https://*.scdn.co; connect-src 'self' https://lrclib.net https://api.spotify.com https://accounts.spotify.com;"
+      "csp": "default-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob: https://i.scdn.co https://*.scdn.co https://*.mzstatic.com; connect-src 'self' https://lrclib.net https://api.spotify.com https://accounts.spotify.com;"
     }
   },
   "bundle": {

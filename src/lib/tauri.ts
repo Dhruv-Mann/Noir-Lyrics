@@ -7,6 +7,7 @@ import type {
   CinematicIntensity,
   DemoControlAction,
   LyricLine,
+  LyricsCandidate,
   LyricsResult,
   PlaybackSource,
   PlaybackState,
@@ -30,6 +31,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   spotifyClientId: "",
   showWordSync: true,
   fontScale: 1.0,
+  lyricOffsetMs: 0,
 };
 
 export function isTauriRuntime(): boolean {
@@ -405,12 +407,14 @@ function getPreviewPlaybackState(): PlaybackState {
     return {
       source,
       isPlaying: false,
+      playbackStatus: "idle",
       trackId: `idle:${source}`,
       title: `${label} Not Active`,
       artist: label,
       album: null,
       durationMs: 0,
       positionMs: 0,
+      sampleAgeMs: 0,
       artworkUrl: null,
       artworkBase64: null,
       timestampUnixMs: Date.now(),
@@ -425,12 +429,14 @@ function getPreviewPlaybackState(): PlaybackState {
   return {
     source: "demo",
     isPlaying: previewState.isPlaying,
+    playbackStatus: previewState.isPlaying ? "playing" : "paused",
     trackId: active.trackId,
     title: active.title,
     artist: active.artist,
     album: active.album,
     durationMs: active.durationMs,
     positionMs: Math.round(previewState.positionMs),
+    sampleAgeMs: 0,
     artworkUrl: active.artworkUrl,
     artworkBase64: null,
     timestampUnixMs: Date.now(),
@@ -508,6 +514,7 @@ export async function fetchLyrics(params: {
   artist: string;
   album?: string | null;
   durationMs?: number;
+  forceRefresh?: boolean;
 }): Promise<LyricsResult> {
   if (!isTauriRuntime()) {
     const found = PREVIEW_DEMO_TRACKS.find(
@@ -543,6 +550,69 @@ export async function fetchLyrics(params: {
     artist: params.artist,
     album: params.album ?? null,
     durationMs: params.durationMs ?? null,
+    forceRefresh: params.forceRefresh ?? false,
+  });
+}
+
+export async function searchLyricsCandidates(
+  query: string,
+  durationMs?: number
+): Promise<LyricsCandidate[]> {
+  if (!isTauriRuntime()) {
+    const q = query.trim().toLowerCase();
+    return PREVIEW_DEMO_TRACKS.filter(
+      (t) =>
+        !q ||
+        t.title.toLowerCase().includes(q) ||
+        t.artist.toLowerCase().includes(q)
+    ).map((t) => ({
+      id: t.trackId,
+      sourceName: "Demo",
+      trackTitle: t.title,
+      artistName: t.artist,
+      albumName: t.album,
+      durationMs: t.durationMs,
+      hasSynced: true,
+      isWordSynced: false,
+      preview: t.lyrics
+        .slice(0, 2)
+        .map((l) => l.text)
+        .join(" · "),
+      rawSynced: null,
+      rawPlain: null,
+      neteaseId: null,
+    }));
+  }
+  return invoke<LyricsCandidate[]>("search_lyrics", {
+    query,
+    durationMs: durationMs ?? null,
+  });
+}
+
+export async function applyLyricsCandidate(params: {
+  trackTitle: string;
+  trackArtist: string;
+  candidate: LyricsCandidate;
+}): Promise<LyricsResult> {
+  if (!isTauriRuntime()) {
+    const found = PREVIEW_DEMO_TRACKS.find((t) => t.trackId === params.candidate.id);
+    if (found) {
+      return {
+        status: "synced",
+        sourceName: "Demo",
+        trackTitle: found.title,
+        artistName: found.artist,
+        syncedLines: found.lyrics,
+        plainLines: found.lyrics.map((l) => l.text),
+        message: null,
+        fromCache: false,
+      };
+    }
+  }
+  return invoke<LyricsResult>("apply_lyrics_candidate", {
+    trackTitle: params.trackTitle,
+    trackArtist: params.trackArtist,
+    candidate: params.candidate,
   });
 }
 

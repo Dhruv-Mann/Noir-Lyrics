@@ -42,15 +42,16 @@ interface SettingsDrawerProps {
 }
 
 const SOURCE_OPTIONS: { id: PreferSource; label: string; hint: string }[] = [
-  { id: "auto", label: "Auto", hint: "Live Media → Spotify → Demo" },
-  { id: "apple_music", label: "Apple Music", hint: "Native OS Media Session" },
-  { id: "system", label: "System Media", hint: "Windows GSMTC / Any App" },
-  { id: "spotify", label: "Spotify", hint: "Official PKCE API" },
-  { id: "demo", label: "Demo Mode", hint: "Built-in Showcase" },
+  { id: "auto", label: "Auto (Recommended)", hint: "Background Detection + Spotify" },
+  { id: "apple_music", label: "Apple Music", hint: "Win / macOS Music / Linux Cider" },
+  { id: "system", label: "System Media", hint: "Windows / macOS / Linux MPRIS" },
+  { id: "spotify", label: "Spotify Account", hint: "Cross-device PKCE OAuth" },
+  { id: "demo", label: "Demo Mode", hint: "Offline Showcase" },
 ];
 
 const SHORTCUTS = [
   { keys: "1", action: "Neural Constellation" },
+  { keys: "- / +", action: "Nudge Lyric Sync (-0.1s / +0.1s)" },
   { keys: "Space", action: "Play / Pause (Demo Mode)" },
   { keys: "N / P or ← / →", action: "Next / Previous Demo Track" },
   { keys: "F or F11", action: "Toggle Fullscreen" },
@@ -77,6 +78,7 @@ export function SettingsDrawer({
 }: SettingsDrawerProps) {
   const [clientIdInput, setClientIdInput] = useState(settings.spotifyClientId || "");
   const [authBusy, setAuthBusy] = useState(false);
+  const [authWaitingBrowser, setAuthWaitingBrowser] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
 
   useEffect(() => {
@@ -84,6 +86,12 @@ export function SettingsDrawer({
       setClientIdInput(settings.spotifyClientId);
     }
   }, [settings.spotifyClientId]);
+
+  useEffect(() => {
+    if (spotifyStatus.connected || spotifyStatus.lastError) {
+      setAuthWaitingBrowser(false);
+    }
+  }, [spotifyStatus.connected, spotifyStatus.lastError]);
 
   const isLight = resolvedTheme === "light";
   const panelStyle = isLight
@@ -109,8 +117,11 @@ export function SettingsDrawer({
   const handleConnect = async () => {
     if (!clientIdInput.trim()) return;
     setAuthBusy(true);
+    setAuthWaitingBrowser(true);
     try {
       await onConnectSpotify(clientIdInput.trim());
+    } catch {
+      setAuthWaitingBrowser(false);
     } finally {
       setAuthBusy(false);
     }
@@ -118,6 +129,7 @@ export function SettingsDrawer({
 
   const handleDisconnect = async () => {
     setAuthBusy(true);
+    setAuthWaitingBrowser(false);
     try {
       await onDisconnectSpotify();
     } finally {
@@ -330,6 +342,47 @@ export function SettingsDrawer({
                   />
                 </div>
 
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                    <span className="font-semibold uppercase tracking-[0.14em] opacity-75">
+                      Lyric Timing Offset
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {(settings.lyricOffsetMs ?? 0) !== 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onUpdateSettings({ lyricOffsetMs: 0 })}
+                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider opacity-70 transition-opacity hover:bg-white/10 hover:opacity-100"
+                        >
+                          Reset
+                        </button>
+                      )}
+                      <span className="font-time opacity-80">
+                        {(settings.lyricOffsetMs ?? 0) > 0 ? "+" : ""}
+                        {((settings.lyricOffsetMs ?? 0) / 1000).toFixed(2)}s
+                      </span>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={-3000}
+                    max={3000}
+                    step={50}
+                    value={settings.lyricOffsetMs ?? 0}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        lyricOffsetMs: parseInt(e.target.value, 10),
+                      })
+                    }
+                    className="w-full accent-current"
+                  />
+                  <div className="mt-1 flex justify-between text-[10px] opacity-50">
+                    <span>-3.0s Delay</span>
+                    <span>Live (0.0s)</span>
+                    <span>+3.0s Advance</span>
+                  </div>
+                </div>
+
                 <label className="flex cursor-pointer items-center justify-between">
                   <div>
                     <span className="block text-xs font-medium">
@@ -429,6 +482,12 @@ export function SettingsDrawer({
                   })}
                 </div>
 
+                <p className={`text-[11px] leading-relaxed ${mutedText}`}>
+                  {settings.preferSource === "auto"
+                    ? "Auto mode listens in the background every moment—just press play in Spotify, Apple Music, or a browser and VERSE syncs automatically with zero login."
+                    : "Switch to Auto to let VERSE automatically lock onto whatever music starts playing on this device."}
+                </p>
+
                 <div
                   className={`rounded-xl border p-3 text-xs ${
                     isLight
@@ -439,33 +498,33 @@ export function SettingsDrawer({
                   <div className="flex items-center justify-between font-medium">
                     <span className="flex items-center gap-1.5">
                       <span className="h-2 w-2 rounded-full bg-[#fb3b5a]" />
-                      Apple Music Integration
+                      Apple Music (Zero Sign-In)
                     </span>
                     <span
                       className={`text-[10px] uppercase tracking-wider ${
                         appleMusicPlaying ? "text-emerald-400" : "opacity-65"
                       }`}
                     >
-                      {appleMusicPlaying ? "Playing Now" : "Standby"}
+                      {appleMusicPlaying ? "Playing Now" : "Listening"}
                     </span>
                   </div>
                   <p className={`mt-1.5 text-[11px] leading-relaxed ${mutedText}`}>
-                    On Windows, Apple Music Desktop integrates natively via
-                    Windows Media Session (GSMTC) with zero API keys needed
-                    (and on macOS via Music.app).
+                    Works natively via Windows Media Session (GSMTC), macOS
+                    Music.app, and Linux MPRIS (Cider) with no Apple Developer
+                    account required.
                     {!appleMusicPlaying &&
                       (settings.preferSource === "apple_music" ||
                         settings.preferSource === "auto") &&
-                      " Start playing a track in Apple Music to lock on automatically."}
+                      " Press play in Apple Music to connect automatically."}
                   </p>
                 </div>
               </section>
 
-              {/* Spotify PKCE Setup */}
+              {/* Spotify Account OAuth (PKCE) */}
               <section className={`space-y-3 rounded-2xl border p-4 ${cardStyle}`}>
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-[0.14em] opacity-75">
-                    Spotify PKCE OAuth
+                    Spotify Account Sign-In
                   </span>
                   <span
                     className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
@@ -474,51 +533,17 @@ export function SettingsDrawer({
                         : "bg-current/10 opacity-70"
                     }`}
                   >
-                    {spotifyStatus.connected ? "Connected" : "Not Connected"}
+                    {spotifyStatus.connected ? "Signed In" : "Optional"}
                   </span>
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-[11px] opacity-75">
-                    Spotify App Client ID (public PKCE ID — never a secret)
-                  </label>
-                  <input
-                    type="text"
-                    value={clientIdInput}
-                    onChange={(e) => setClientIdInput(e.target.value)}
-                    placeholder="e.g. 9f2c... (32-char Client ID)"
-                    className={`w-full rounded-xl border px-3 py-2 font-time text-xs outline-none transition ${
-                      isLight
-                        ? "border-black/15 bg-white/80 focus:border-zinc-900"
-                        : "border-white/15 bg-black/40 focus:border-white/40"
-                    }`}
-                  />
-                </div>
+                <p className={`text-[11px] leading-relaxed ${mutedText}`}>
+                  Desktop Spotify is already auto-detected without logging in.
+                  Sign in here only to track Spotify Connect across phones,
+                  browsers, or speakers.
+                </p>
 
-                <div>
-                  <span className="mb-1 block text-[11px] opacity-75">
-                    Redirect URI (register in Spotify Developer Dashboard)
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <code className="flex-1 truncate rounded-lg border border-current/10 bg-black/15 px-2.5 py-1.5 font-time text-[11px]">
-                      {redirectUri}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyUri()}
-                      className="rounded-lg border border-current/10 p-1.5 opacity-80 transition hover:opacity-100"
-                      title="Copy Redirect URI"
-                    >
-                      {copiedUri ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 pt-1">
+                <div className="flex items-center gap-2 pt-0.5">
                   <button
                     type="button"
                     disabled={authBusy || !clientIdInput.trim()}
@@ -531,8 +556,10 @@ export function SettingsDrawer({
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
                     {spotifyStatus.connected
-                      ? "Reconnect Spotify"
-                      : "Connect Spotify"}
+                      ? "Re-authenticate Spotify"
+                      : authWaitingBrowser
+                      ? "Waiting for Browser Login…"
+                      : "Sign in with Spotify"}
                   </button>
 
                   {spotifyStatus.connected && (
@@ -543,10 +570,90 @@ export function SettingsDrawer({
                       className="flex items-center gap-1 rounded-xl border border-rose-500/30 px-3 py-2 text-xs font-medium text-rose-400 transition hover:bg-rose-500/15"
                     >
                       <Unplug className="h-3.5 w-3.5" />
-                      Disconnect
+                      Sign Out
                     </button>
                   )}
                 </div>
+
+                <details open={!clientIdInput.trim()} className="group pt-1">
+                  <summary className="cursor-pointer select-none text-[11px] font-medium opacity-70 hover:opacity-100">
+                    {clientIdInput.trim()
+                      ? "App Client ID & Callback URI Settings"
+                      : "First-time setup: Add your Spotify App Client ID"}
+                  </summary>
+
+                  <div className="mt-2.5 space-y-2.5">
+                    {!clientIdInput.trim() && (
+                      <div className={`rounded-xl border border-current/10 bg-black/15 p-2.5 text-[11px] leading-relaxed ${mutedText}`}>
+                        1. Create a free app at{" "}
+                        <a
+                          href="https://developer.spotify.com/dashboard"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline decoration-current/40 hover:opacity-100"
+                        >
+                          developer.spotify.com/dashboard
+                        </a>{" "}
+                        and add the Redirect URI below.
+                        <br />
+                        2. Paste its Client ID here and click{" "}
+                        <strong>Sign in with Spotify</strong>.
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="mb-1 block text-[11px] opacity-75">
+                        Spotify App Client ID (public PKCE ID — never a secret)
+                      </label>
+                      <input
+                        type="text"
+                        value={clientIdInput}
+                        onChange={(e) => setClientIdInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && clientIdInput.trim()) {
+                            void handleConnect();
+                          }
+                        }}
+                        placeholder="Paste 32-char Spotify Client ID"
+                        className={`w-full rounded-xl border px-3 py-2 font-time text-xs outline-none transition ${
+                          isLight
+                            ? "border-black/15 bg-white/80 focus:border-zinc-900"
+                            : "border-white/15 bg-black/40 focus:border-white/40"
+                        }`}
+                      />
+                    </div>
+
+                    <div>
+                      <span className="mb-1 block text-[11px] opacity-75">
+                        Redirect URI
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <code className="flex-1 truncate rounded-lg border border-current/10 bg-black/15 px-2.5 py-1.5 font-time text-[11px]">
+                          {redirectUri}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUri()}
+                          className="rounded-lg border border-current/10 p-1.5 opacity-80 transition hover:opacity-100"
+                          title="Copy Redirect URI"
+                        >
+                          {copiedUri ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                {authWaitingBrowser && !spotifyStatus.lastError && (
+                  <p className="rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-300">
+                    Complete sign-in in your browser — VERSE will connect
+                    automatically as soon as Spotify redirects back.
+                  </p>
+                )}
 
                 {spotifyStatus.lastError && (
                   <p className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-300">

@@ -4,8 +4,10 @@ import {
   extractPaletteFromArtwork,
   rgbTupleString,
 } from "../lib/colorExtract";
+import { samplePlaybackClockMs } from "../lib/lyricSync";
 import { cycleVisualMode, normalizeVisualMode, VISUAL_MODES } from "../lib/modes";
 import {
+  applyLyricsCandidate,
   controlDemoPlayback,
   DEFAULT_SETTINGS,
   disconnectSpotify,
@@ -34,7 +36,10 @@ import type {
   AppSettings,
   ColorPalette,
   DemoControlAction,
+  LyricsCandidate,
   LyricsResult,
+  PlaybackClock,
+  PlaybackPlayState,
   PlaybackState,
   PlatformCapabilities,
   PreferSource,
@@ -45,11 +50,14 @@ import type {
 } from "../types/verse";
 
 const IDLE_TIMEOUT_MS = 3200;
-const POLL_INTERVAL_MS = 650;
+const POLL_INTERVAL_MS = 220;
+const UI_PROGRESS_TICK_MS = 100;
 
 export interface VerseSession {
   playback: PlaybackState;
   positionMs: number;
+  syncedPositionMs: number;
+  playbackClockRef: React.MutableRefObject<PlaybackClock>;
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
   settings: AppSettings;
@@ -68,6 +76,7 @@ export interface VerseSession {
   osReducedMotion: boolean;
   effectiveReducedMotion: boolean;
   updateSettings: (patch: Partial<AppSettings>) => void;
+  adjustLyricOffset: (deltaMs: number) => void;
   setVisualMode: (mode: VisualMode) => void;
   toggleTheme: () => void;
   toggleAlwaysOnTop: () => void;
@@ -78,6 +87,7 @@ export interface VerseSession {
   connectSpotify: (clientId: string) => Promise<void>;
   disconnectSpotifyAuth: () => Promise<void>;
   retryLyrics: () => void;
+  selectLyricsCandidate: (candidate: LyricsCandidate) => Promise<void>;
   wakeChrome: () => void;
 }
 
@@ -130,9 +140,22 @@ export function useVerseSession(): VerseSession {
     return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   });
 
-  const anchorPosRef = useRef<number>(0);
-  const anchorPerfRef = useRef<number>(performance.now());
+  const playbackClockRef = useRef<PlaybackClock>({
+    basePosMs: 0,
+    anchorPerfMs: typeof performance !== "undefined" ? performance.now() : 0,
+    durationMs: 0,
+    isPlaying: false,
+    status: "idle",
+    songMetaKey: "",
+    seq: 0,
+  });
+  const pollSeqRef = useRef<number>(0);
+  const lastAppliedSeqRef = useRef<number>(0);
   const activeTrackKeyRef = useRef<string>("");
+  const activeSongMetaRef = useRef<string>("");
+  const loadedTrackKeyRef = useRef<string>("");
+  const backwardRegressionStreakRef = useRef<number>(0);
+  const blockedRegressionsTotalRef = useRef<number>(0);
   const lyricsSeqRef = useRef<number>(0);
   const idleTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
@@ -220,26 +243,150 @@ export function useVerseSession(): VerseSession {
     };
   }, [settingsOpen, wakeChrome]);
 
-  const applyPlaybackState = useCallback((next: PlaybackState, forceSnap = false) => {
-    setPlayback(next);
-    const nowPerf = performance.now();
-    const hasTrack = !isIdlePlayback(next);
-    const nextTrackKey = hasTrack
-      ? `${next.trackId}::${next.title}::${next.artist}`
-      : "";
-    const trackChanged = nextTrackKey !== activeTrackKeyRef.current;
+  const applyPlaybackState = useCallback(
+    (next: PlaybackState, forceSnap = false, reqStartPerf?: number, pollSeq?: number) => {
+      if (pollSeq !== undefined && pollSeq < lastAppliedSeqRef.current) {
+        return;
+      }
+      if (pollSeq !== undefined) {
+        lastAppliedSeqRef.current = pollSeq;
+      }
 
-    const currentEstimated = next.isPlaying
-      ? anchorPosRef.current + (nowPerf - anchorPerfRef.current)
-      : anchorPosRef.current;
-    const drift = Math.abs(next.positionMs - currentEstimated);
+      setPlayback(next);
+      const nowPerf = performance.now();
+      const rttMs = reqStartPerf !== undefined ? Math.max(0, nowPerf - reqStartPerf) : 0;
+      const sampleAgeMs = Math.min(50, next.sampleAgeMs ?? 0);
+      // Spotify already compensates HTTP RTT/2 in Rust; local IPC splits local COM/IPC latency
+      const anchorPerf =
+        reqStartPerf !== undefined && next.source !== "spotify" && next.source !== "demo"
+          ? nowPerf - sampleAgeMs - Math.min(25, rttMs * 0.5)
+          : nowPerf - sampleAgeMs;
 
-    if (forceSnap || trackChanged || !next.isPlaying || drift > 480) {
-      anchorPosRef.current = next.positionMs;
-      anchorPerfRef.current = nowPerf;
-      setPositionMs(next.positionMs);
-    }
-  }, []);
+      const hasTrack = !isIdlePlayback(next);
+      const nextTrackKey = hasTrack
+        ? `${next.trackId}::${next.title}::${next.artist}`
+        : "";
+      const nextSongMeta = hasTrack
+        ? `${next.title.trim().toLowerCase()}::${next.artist.trim().toLowerCase()}`
+        : "";
+      const nextStatus: PlaybackPlayState = hasTrack
+        ? next.playbackStatus ?? (next.isPlaying ? "playing" : "paused")
+        : "idle";
+      const nextIsPlaying = nextStatus === "playing" && next.isPlaying;
+
+      const clock = playbackClockRef.current;
+      const trackChanged = nextTrackKey !== activeTrackKeyRef.current;
+      const sameSong = hasTrack && nextSongMeta !== "" && nextSongMeta === clock.songMetaKey;
+      const predictedNow = samplePlaybackClockMs(clock, anchorPerf);
+      const delta = next.positionMs - predictedNow;
+      const absDrift = Math.abs(delta);
+
+      // Update dev/verification telemetry without cluttering UI
+      if (typeof window !== "undefined") {
+        (window as unknown as Record<string, unknown>).__VERSE_SYNC_TELEMETRY__ = {
+          source: next.source,
+          status: nextStatus,
+          rttMs: Math.round(rttMs),
+          sampleAgeMs,
+          driftMs: Math.round(delta),
+          blockedRegressions: blockedRegressionsTotalRef.current,
+          clockPosMs: Math.round(predictedNow),
+          reportedPosMs: next.positionMs,
+        };
+      }
+
+      // Explicit state transitions (new song, forced control action, pause, resume, buffering)
+      const stateTransition =
+        forceSnap ||
+        (trackChanged && !sameSong) ||
+        clock.status !== nextStatus ||
+        clock.isPlaying !== nextIsPlaying;
+
+      if (stateTransition) {
+        backwardRegressionStreakRef.current = 0;
+        playbackClockRef.current = {
+          basePosMs: next.positionMs,
+          anchorPerfMs: anchorPerf,
+          durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+          isPlaying: nextIsPlaying,
+          status: nextStatus,
+          songMetaKey: nextSongMeta,
+          seq: clock.seq + 1,
+        };
+        setPositionMs(next.positionMs);
+        return;
+      }
+
+      if (!nextIsPlaying) {
+        // While paused or buffering, reflect explicit scrubs directly.
+        if (absDrift > 50) {
+          playbackClockRef.current = {
+            ...clock,
+            basePosMs: next.positionMs,
+            anchorPerfMs: anchorPerf,
+            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+            seq: clock.seq + 1,
+          };
+          setPositionMs(next.positionMs);
+        }
+        return;
+      }
+
+      // Continuous forward playback on the same song: enforce strict monotonicity!
+      if (delta < -90) {
+        if (Math.abs(delta) >= 2200) {
+          // Genuine backward seek / song restart (>= 2.2s drop)
+          console.info(
+            `[VERSE][SYNC] Explicit backward seek: ${Math.round(predictedNow)}ms -> ${next.positionMs}ms`
+          );
+          backwardRegressionStreakRef.current = 0;
+          playbackClockRef.current = {
+            ...clock,
+            basePosMs: next.positionMs,
+            anchorPerfMs: anchorPerf,
+            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+            seq: clock.seq + 1,
+          };
+          setPositionMs(next.positionMs);
+          return;
+        }
+
+        // Unexplained sub-2.2s backward timestamp glitch (e.g. ~0.5s GSMTC quantization / startup pulse):
+        // Block backward jump and log for diagnostics.
+        backwardRegressionStreakRef.current += 1;
+        blockedRegressionsTotalRef.current += 1;
+        console.warn(
+          `[VERSE][SYNC] Blocked backward jump (${Math.round(delta)}ms, streak=${backwardRegressionStreakRef.current}, predicted=${Math.round(predictedNow)}ms, reported=${next.positionMs}ms)`
+        );
+        return;
+      }
+
+      backwardRegressionStreakRef.current = 0;
+
+      if (absDrift > 220) {
+        // Large forward jump (forward seek) -> snap monotonically forward.
+        playbackClockRef.current = {
+          ...clock,
+          basePosMs: Math.max(predictedNow, next.positionMs),
+          anchorPerfMs: anchorPerf,
+          durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+          seq: clock.seq + 1,
+        };
+        setPositionMs(playbackClockRef.current.basePosMs);
+      } else if (delta > 30) {
+        // Smooth monotonic forward PLL catch-up (never jumps backwards)
+        const nudged = predictedNow + delta * 0.35;
+        playbackClockRef.current = {
+          ...clock,
+          basePosMs: nudged,
+          anchorPerfMs: anchorPerf,
+          durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+          seq: clock.seq + 1,
+        };
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -270,7 +417,8 @@ export function useVerseSession(): VerseSession {
         setCapabilities(caps);
         setOsTheme(initialOsTheme);
         setIsMaximized(initialMax);
-        applyPlaybackState(initialPlayback, true);
+        const mySeq = ++pollSeqRef.current;
+    applyPlaybackState(initialPlayback, true, undefined, mySeq);
 
         if (loadedSettings.alwaysOnTop) {
           void setWindowAlwaysOnTop(true);
@@ -319,50 +467,55 @@ export function useVerseSession(): VerseSession {
   useEffect(() => {
     if (!isWindowVisible) return;
     let active = true;
-    const poll = async () => {
+    let timeoutId: number | null = null;
+
+    // Sequential non-overlapping poll loop with sequence numbers so stale IPC replies cannot overwrite newer state.
+    const scheduleNext = () => {
+      if (!active) return;
+      timeoutId = window.setTimeout(() => {
+        void runPoll();
+      }, POLL_INTERVAL_MS);
+    };
+
+    const runPoll = async () => {
+      const mySeq = ++pollSeqRef.current;
       try {
+        const reqStarted = performance.now();
         const next = await getPlaybackState();
-        if (active) applyPlaybackState(next);
+        if (active) applyPlaybackState(next, false, reqStarted, mySeq);
       } catch {
         // Ignore transient poll hiccups
+      } finally {
+        scheduleNext();
       }
     };
-    const timer = window.setInterval(() => {
-      void poll();
-    }, POLL_INTERVAL_MS);
+
+    scheduleNext();
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
   }, [isWindowVisible, applyPlaybackState]);
 
   const hasActiveTrack = !isIdlePlayback(playback);
 
+  // Throttled 10Hz UI clock for NowPlayingDock scrubber & live caption accessibility
+  // (3D WebGL visualizer reads playbackClockRef directly inside useFrame at vsync with zero React delay!)
   useEffect(() => {
     if (!playback.isPlaying || !isWindowVisible || !hasActiveTrack) {
       return;
     }
-    anchorPosRef.current = positionMs;
-    anchorPerfRef.current = performance.now();
-
-    let rafId = 0;
-    const duration = playback.durationMs || Number.MAX_SAFE_INTEGER;
-
-    const tick = (now: number) => {
-      const elapsed = Math.max(0, now - anchorPerfRef.current);
-      const nextPos = Math.min(duration, anchorPosRef.current + elapsed);
-      setPositionMs(nextPos);
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const timer = window.setInterval(() => {
+      setPositionMs(samplePlaybackClockMs(playbackClockRef.current));
+    }, UI_PROGRESS_TICK_MS);
+    return () => window.clearInterval(timer);
   }, [playback.isPlaying, isWindowVisible, hasActiveTrack, playback.trackId]);
 
-  const loadTrackAssets = useCallback(async (pb: PlaybackState) => {
+  const loadTrackAssets = useCallback(async (pb: PlaybackState, forceRefresh = false) => {
     if (isIdlePlayback(pb)) {
       activeTrackKeyRef.current = "";
+      activeSongMetaRef.current = "";
+      loadedTrackKeyRef.current = "";
       setLyrics(null);
       setLyricsLoading(false);
       setPalette(DEFAULT_PALETTE);
@@ -370,9 +523,21 @@ export function useVerseSession(): VerseSession {
     }
 
     const key = `${pb.trackId}::${pb.title}::${pb.artist}`;
+    const metaKey = `${pb.title.trim().toLowerCase()}::${pb.artist.trim().toLowerCase()}`;
+    if (!forceRefresh && loadedTrackKeyRef.current === metaKey && metaKey !== "") {
+      activeTrackKeyRef.current = key;
+      activeSongMetaRef.current = metaKey;
+      return;
+    }
+
+    const isNewSong = !forceRefresh && loadedTrackKeyRef.current !== metaKey;
     activeTrackKeyRef.current = key;
+    activeSongMetaRef.current = metaKey;
     const seq = ++lyricsSeqRef.current;
 
+    if (isNewSong) {
+      setLyrics(null);
+    }
     setLyricsLoading(true);
     const seed = `${pb.trackId}-${pb.title}-${pb.artist}`;
     const artworkSrc = getArtworkSrc(pb);
@@ -389,8 +554,10 @@ export function useVerseSession(): VerseSession {
         artist: pb.artist,
         album: pb.album,
         durationMs: pb.durationMs,
+        forceRefresh,
       });
       if (seq === lyricsSeqRef.current) {
+        loadedTrackKeyRef.current = metaKey;
         setLyrics(res);
         setLyricsLoading(false);
       }
@@ -436,8 +603,23 @@ export function useVerseSession(): VerseSession {
   }, [artworkIdentity, hasActiveTrack]);
 
   const retryLyrics = useCallback(() => {
-    void loadTrackAssets(playback);
+    void loadTrackAssets(playback, true);
   }, [loadTrackAssets, playback]);
+
+  const selectLyricsCandidate = useCallback(
+    async (candidate: LyricsCandidate) => {
+      const seq = ++lyricsSeqRef.current;
+      const res = await applyLyricsCandidate({
+        trackTitle: playback.title,
+        trackArtist: playback.artist,
+        candidate,
+      });
+      if (seq === lyricsSeqRef.current) {
+        setLyrics(res);
+      }
+    },
+    [playback.title, playback.artist]
+  );
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => {
@@ -446,6 +628,15 @@ export function useVerseSession(): VerseSession {
       return next;
     });
   }, []);
+
+  const adjustLyricOffset = useCallback(
+    (deltaMs: number) => {
+      const current = settingsRef.current.lyricOffsetMs ?? 0;
+      const nextOffset = Math.max(-5000, Math.min(5000, current + deltaMs));
+      updateSettings({ lyricOffsetMs: nextOffset });
+    },
+    [updateSettings]
+  );
 
   const setVisualMode = useCallback(
     (visualMode: VisualMode) => {
@@ -616,6 +807,20 @@ export function useVerseSession(): VerseSession {
         case "L":
           toggleTheme();
           break;
+        case "-":
+        case "_":
+          if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            adjustLyricOffset(-100);
+          }
+          break;
+        case "=":
+        case "+":
+          if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            adjustLyricOffset(100);
+          }
+          break;
         case "s":
         case "S":
           setSettingsOpen((prev) => !prev);
@@ -635,6 +840,7 @@ export function useVerseSession(): VerseSession {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    adjustLyricOffset,
     demoControl,
     isFullscreen,
     playback.source,
@@ -647,10 +853,14 @@ export function useVerseSession(): VerseSession {
     wakeChrome,
   ]);
 
+  const syncedPositionMs = Math.max(0, positionMs + (settings.lyricOffsetMs ?? 0));
+
   return useMemo(
     () => ({
       playback,
       positionMs,
+      syncedPositionMs,
+      playbackClockRef,
       lyrics,
       lyricsLoading,
       settings,
@@ -669,6 +879,7 @@ export function useVerseSession(): VerseSession {
       osReducedMotion,
       effectiveReducedMotion,
       updateSettings,
+      adjustLyricOffset,
       setVisualMode,
       toggleTheme,
       toggleAlwaysOnTop,
@@ -679,11 +890,13 @@ export function useVerseSession(): VerseSession {
       connectSpotify,
       disconnectSpotifyAuth,
       retryLyrics,
+      selectLyricsCandidate,
       wakeChrome,
     }),
     [
       playback,
       positionMs,
+      syncedPositionMs,
       lyrics,
       lyricsLoading,
       settings,
@@ -700,6 +913,7 @@ export function useVerseSession(): VerseSession {
       osReducedMotion,
       effectiveReducedMotion,
       updateSettings,
+      adjustLyricOffset,
       setVisualMode,
       toggleTheme,
       toggleAlwaysOnTop,
@@ -710,6 +924,7 @@ export function useVerseSession(): VerseSession {
       connectSpotify,
       disconnectSpotifyAuth,
       retryLyrics,
+      selectLyricsCandidate,
       wakeChrome,
     ]
   );

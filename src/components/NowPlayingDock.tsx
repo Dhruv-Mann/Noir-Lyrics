@@ -1,4 +1,4 @@
-import { Disc3, Pause, Play, SkipBack, SkipForward } from "lucide-react";
+import { Disc3, Pause, Play, Search, SkipBack, SkipForward } from "lucide-react";
 import { useRef, useState } from "react";
 import { rgbToCss } from "../lib/colorExtract";
 import { formatTimeMs } from "../lib/lyricSync";
@@ -8,6 +8,7 @@ import type {
   DemoControlAction,
   PlaybackSource,
   PlaybackState,
+  PreferSource,
   ResolvedTheme,
 } from "../types/verse";
 
@@ -19,6 +20,11 @@ interface NowPlayingDockProps {
   isIdle: boolean;
   compactMode: boolean;
   settingsOpen: boolean;
+  preferSource?: PreferSource;
+  lyricOffsetMs?: number;
+  onAdjustLyricOffset?: (deltaMs: number) => void;
+  onOpenSettings?: () => void;
+  onOpenLyricsSearch?: () => void;
   onDemoControl: (action: DemoControlAction, valueMs?: number) => void;
 }
 
@@ -102,6 +108,11 @@ export function NowPlayingDock({
   isIdle,
   compactMode,
   settingsOpen,
+  preferSource = "auto",
+  lyricOffsetMs = 0,
+  onAdjustLyricOffset,
+  onOpenSettings,
+  onOpenLyricsSearch,
   onDemoControl,
 }: NowPlayingDockProps) {
   const [hovered, setHovered] = useState(false);
@@ -175,9 +186,14 @@ export function NowPlayingDock({
                 <p className="truncate text-sm font-medium leading-tight">
                   {playback.title}
                 </p>
-                <span className="hidden shrink-0 sm:inline-flex">
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  title="Playback source & account settings (S)"
+                  className="hidden shrink-0 cursor-pointer transition hover:opacity-85 sm:inline-flex"
+                >
                   <SourceBadge source={playback.source} isLight={isLight} />
-                </span>
+                </button>
               </div>
               <p
                 className={`truncate text-xs ${
@@ -185,12 +201,22 @@ export function NowPlayingDock({
                 }`}
               >
                 {playback.artist}
+                {isDemo && preferSource === "auto" && !compactMode && (
+                  <span className="ml-2 hidden text-[10px] opacity-60 sm:inline">
+                    · Auto-listening for Spotify / Apple Music
+                  </span>
+                )}
               </p>
             </div>
 
-            <div className="shrink-0 sm:hidden">
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="Playback source & account settings"
+              className="shrink-0 cursor-pointer sm:hidden"
+            >
               <SourceBadge source={playback.source} isLight={isLight} />
-            </div>
+            </button>
           </div>
 
           <div className="mt-1.5 flex items-center gap-2">
@@ -235,6 +261,60 @@ export function NowPlayingDock({
             </span>
           </div>
         </div>
+
+        {!compactMode && onAdjustLyricOffset && (
+          <div
+            className={`flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.5 ${
+              isLight
+                ? "border-black/10 bg-black/[0.04] text-zinc-700"
+                : "border-white/10 bg-white/[0.05] text-zinc-300"
+            }`}
+            title="Fine-tune lyric sync (- / + keys)"
+          >
+            <button
+              type="button"
+              onClick={() => onAdjustLyricOffset(-100)}
+              aria-label="Delay lyrics by 100ms"
+              title="Delay lyrics (-0.1s)"
+              className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
+                isLight ? "hover:bg-black/10" : "hover:bg-white/12"
+              }`}
+            >
+              -
+            </button>
+            <span className="font-time min-w-[3.1rem] text-center text-[10px] opacity-80">
+              {(lyricOffsetMs ?? 0) > 0 ? "+" : ""}
+              {((lyricOffsetMs ?? 0) / 1000).toFixed(1)}s
+            </span>
+            <button
+              type="button"
+              onClick={() => onAdjustLyricOffset(100)}
+              aria-label="Advance lyrics by 100ms"
+              title="Advance lyrics (+0.1s)"
+              className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
+                isLight ? "hover:bg-black/10" : "hover:bg-white/12"
+              }`}
+            >
+              +
+            </button>
+          </div>
+        )}
+
+        {onOpenLyricsSearch && (
+          <button
+            type="button"
+            onClick={onOpenLyricsSearch}
+            title="Search / Match Lyrics"
+            aria-label="Search or match lyrics"
+            className={`shrink-0 rounded-full p-2 transition-colors ${
+              isLight
+                ? "text-zinc-700 hover:bg-black/8"
+                : "text-zinc-300 hover:bg-white/12"
+            }`}
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+        )}
 
         {isDemo && (
           <div className="flex shrink-0 items-center gap-1 border-l border-current/10 pl-2">

@@ -1,5 +1,7 @@
 export type PlaybackSource = "demo" | "systemMedia" | "spotify" | "appleMusic";
 
+export type PlaybackPlayState = "playing" | "paused" | "buffering" | "idle";
+
 export type PreferSource = "auto" | "demo" | "system" | "spotify" | "apple_music";
 
 export type VisualMode = "neural";
@@ -24,12 +26,14 @@ export type DemoControlAction =
 export interface PlaybackState {
   source: PlaybackSource;
   isPlaying: boolean;
+  playbackStatus?: PlaybackPlayState;
   trackId: string;
   title: string;
   artist: string;
   album?: string | null;
   durationMs: number;
   positionMs: number;
+  sampleAgeMs?: number;
   artworkUrl?: string | null;
   artworkBase64?: string | null;
   timestampUnixMs: number;
@@ -37,6 +41,16 @@ export interface PlaybackState {
   statusMessage?: string | null;
   demoTrackIndex?: number | null;
   demoTrackCount: number;
+}
+
+export interface PlaybackClock {
+  basePosMs: number;
+  anchorPerfMs: number;
+  durationMs: number;
+  isPlaying: boolean;
+  status: PlaybackPlayState;
+  songMetaKey: string;
+  seq: number;
 }
 
 export interface LyricWord {
@@ -65,6 +79,21 @@ export interface LyricsResult {
   fromCache: boolean;
 }
 
+export interface LyricsCandidate {
+  id: string;
+  sourceName: string;
+  trackTitle: string;
+  artistName: string;
+  albumName?: string | null;
+  durationMs?: number | null;
+  hasSynced: boolean;
+  isWordSynced: boolean;
+  preview: string;
+  rawSynced?: string | null;
+  rawPlain?: string | null;
+  neteaseId?: number | null;
+}
+
 export interface AppSettings {
   visualMode: VisualMode;
   theme: ThemeMode;
@@ -79,6 +108,7 @@ export interface AppSettings {
   spotifyClientId: string;
   showWordSync: boolean;
   fontScale: number;
+  lyricOffsetMs: number;
 }
 
 export interface SpotifyStatus {

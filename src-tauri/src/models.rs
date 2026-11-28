@@ -31,6 +31,22 @@ impl<'de> Deserialize<'de> for SharedStr {
     }
 }
 
+/// Current playback transport state reported by the audio source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackPlayState {
+    Playing,
+    Paused,
+    Buffering,
+    Idle,
+}
+
+impl Default for PlaybackPlayState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
 /// Active playback source reported to the frontend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,12 +63,16 @@ pub enum PlaybackSource {
 pub struct PlaybackState {
     pub source: PlaybackSource,
     pub is_playing: bool,
+    #[serde(default)]
+    pub playback_status: PlaybackPlayState,
     pub track_id: String,
     pub title: String,
     pub artist: String,
     pub album: Option<String>,
     pub duration_ms: u64,
     pub position_ms: u64,
+    #[serde(default)]
+    pub sample_age_ms: u64,
     pub artwork_url: Option<String>,
     pub artwork_base64: Option<SharedStr>,
     pub timestamp_unix_ms: u64,
@@ -109,6 +129,24 @@ pub struct LyricsResult {
     pub from_cache: bool,
 }
 
+/// Candidate match returned by `search_lyrics` for Sonora-style manual lyric matching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsCandidate {
+    pub id: String,
+    pub source_name: String,
+    pub track_title: String,
+    pub artist_name: String,
+    pub album_name: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub has_synced: bool,
+    pub is_word_synced: bool,
+    pub preview: String,
+    pub raw_synced: Option<String>,
+    pub raw_plain: Option<String>,
+    pub netease_id: Option<u64>,
+}
+
 /// Persisted user preferences.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -130,6 +168,8 @@ pub struct AppSettings {
     pub particle_intensity: f32,
     #[serde(default = "default_visual_effects_enabled")]
     pub visual_effects_enabled: bool,
+    #[serde(default)]
+    pub lyric_offset_ms: i64,
 }
 
 fn default_visual_mode() -> String {
@@ -150,10 +190,17 @@ fn default_visual_effects_enabled() -> bool {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        let env_client_id = std::env::var("SPOTIFY_CLIENT_ID")
+        let bundled_client_id = option_env!("VERSE_SPOTIFY_CLIENT_ID")
+            .or(option_env!("SPOTIFY_CLIENT_ID"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let env_client_id = std::env::var("VERSE_SPOTIFY_CLIENT_ID")
+            .or_else(|_| std::env::var("SPOTIFY_CLIENT_ID"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or(bundled_client_id)
             .unwrap_or_default();
 
         Self {
@@ -170,6 +217,7 @@ impl Default for AppSettings {
             cinematic_intensity: default_cinematic_intensity(),
             particle_intensity: default_particle_intensity(),
             visual_effects_enabled: default_visual_effects_enabled(),
+            lyric_offset_ms: 0,
         }
     }
 }

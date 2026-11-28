@@ -18,6 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Camera } from "lucide-react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
@@ -28,17 +29,20 @@ import {
   getResolvedLineWords,
   getWordDurationMs,
   getWordWeight,
+  samplePlaybackClockMs,
 } from "../../lib/lyricSync";
 import type {
   AppSettings,
   ColorPalette,
   LyricsResult,
+  PlaybackClock,
   PlaybackState,
 } from "../../types/verse";
 
 export interface NeuralConstellationModeProps {
   playback: PlaybackState;
   positionMs: number;
+  playbackClockRef?: React.MutableRefObject<PlaybackClock>;
   lyrics: LyricsResult | null;
   palette: ColorPalette;
   settings: AppSettings;
@@ -50,14 +54,15 @@ export interface NeuralConstellationModeProps {
 // Constants & Compute-Budget Tuning
 // ---------------------------------------------------------------------------
 
-const RETENTION_MS = 16000; // how long past words stay suspended before fading out
-const FADE_SPAN_MS = 4400; // smooth fade-out tail duration
-const MAX_VISIBLE_WORDS = 18; // uncluttered neural horizon
-const MAX_CONNECTIONS = 60; // capacity of batched curved energy filaments
+const RETENTION_MS = 4500; // concise lingering window so surrounding words stay uncluttered
+const FADE_SPAN_MS = 1800; // smooth atmospheric tail fade-out
+const MAX_VISIBLE_WORDS = 5; // extreme focus: active word + small cluster of 4 surrounding words
+const PREWARM_AHEAD_WORDS = 2; // pre-mount & upload textures silently before vocal onset (0ms stutter)
+const MAX_CONNECTIONS = 45; // capacity of batched curved energy filaments
 const CONN_SEGMENTS = 14; // smooth quadratic Bezier segments (low vertex count)
 const MAX_SYNAPTIC_BEADS = 180; // luminous nodes along connections
 const MAX_BURST_PARTICLES = 360; // spawn burst pool
-const AMBIENT_DUST_COUNT = 200; // subtle deep-space floating particles
+const AMBIENT_DUST_COUNT = 160; // subtle deep-space floating particles
 const WORD_TEX_MAX_CACHE = 84; // LRU texture cache cap
 
 // ---------------------------------------------------------------------------
@@ -196,23 +201,39 @@ function buildNeuralGraph(
   const tempSide = new THREE.Vector3();
   const upPerp = new THREE.Vector3();
 
+  let pocketX = 0;
+  let pocketY = 0;
+  let extraZ = 0;
+
   for (let i = 0; i < rawWords.length; i++) {
     const rw = rawWords[i];
-    const t = i * 0.36;
+    const isLineBreak = i > 0 && rw.lineIndex !== rawWords[i - 1].lineIndex;
+    if (isLineBreak) {
+      // Dramatic phrase transition leap into a fresh 3D atmospheric pocket
+      const leapAngle = rng() * Math.PI * 2;
+      const leapRadius = 3.8 + rng() * 2.6;
+      pocketX += Math.cos(leapAngle) * leapRadius;
+      pocketY += Math.sin(leapAngle) * (leapRadius * 0.52);
+      // Keep meandering within a graceful corridor
+      pocketX = THREE.MathUtils.clamp(pocketX, -8.5, 8.5);
+      pocketY = THREE.MathUtils.clamp(pocketY, -4.5, 4.5);
+      extraZ -= 2.2;
+    }
 
-    // Gentle meandering 3D spine advancing along -Z so camera travels through evolving network
-    const spineX = Math.sin(t * 0.55 + phaseA) * 3.0 + Math.cos(t * 0.23 + phaseB) * 1.25;
-    const spineY = Math.cos(t * 0.43 + phaseB) * 1.6 + Math.sin(t * 0.19) * 0.65;
-    const spineZ = -i * 1.35;
+    const t = i * 0.28;
+    const spineX = pocketX + Math.sin(t * 0.45 + phaseA) * 0.65;
+    const spineY = pocketY + Math.cos(t * 0.38 + phaseB) * 0.42;
+    const spineZ = -i * 1.35 + extraZ;
 
+    // Words inside the same lyric phrase stay tightly clustered so camera glides smoothly
     const radialAngle = rng() * Math.PI * 2;
-    const radialDist = 1.1 + rng() * 3.1;
-    let px = spineX + Math.cos(radialAngle) * radialDist * 1.25;
-    let py = spineY + Math.sin(radialAngle) * radialDist * 0.75 + (rng() - 0.5) * 1.05;
-    let pz = spineZ + (rng() * 2 - 1) * 2.2;
+    const radialDist = 0.45 + rng() * 0.95;
+    let px = spineX + Math.cos(radialAngle) * radialDist * 1.1;
+    let py = spineY + Math.sin(radialAngle) * radialDist * 0.65;
+    let pz = spineZ + (rng() * 2 - 1) * 0.65;
 
-    // Prevent unreadable overlapping words among recent neighbors
-    const lookbackStart = Math.max(0, i - 10);
+    // Prevent overlapping words among nearby neighbors while preserving tight phrase grouping
+    const lookbackStart = Math.max(0, i - 6);
     for (let attempt = 0; attempt < 12; attempt++) {
       let tooClose = false;
       for (let j = lookbackStart; j < i; j++) {
@@ -222,16 +243,16 @@ function buildNeuralGraph(
         const dz = pz - prev.z;
         const dist3D = Math.sqrt(dx * dx + dy * dy + dz * dz);
         const distXY = Math.sqrt(dx * dx + dy * dy);
-        if (dist3D < 2.65 || (Math.abs(dz) < 2.4 && distXY < 2.1)) {
+        if (dist3D < 1.75 || (Math.abs(dz) < 1.2 && distXY < 1.55)) {
           tooClose = true;
           break;
         }
       }
       if (!tooClose) break;
       const nudgeAngle = radialAngle + attempt * 2.39996;
-      px += Math.cos(nudgeAngle) * 1.15;
-      py += Math.sin(nudgeAngle) * 0.85;
-      pz += (attempt % 2 === 0 ? -1 : 1) * 0.55;
+      px += Math.cos(nudgeAngle) * 0.72;
+      py += Math.sin(nudgeAngle) * 0.55;
+      pz += (attempt % 2 === 0 ? -1 : 1) * 0.35;
     }
 
     const basePos = new THREE.Vector3(px, py, pz);
@@ -273,7 +294,8 @@ function buildNeuralGraph(
       addConnection(i - 1, true);
     }
 
-    const desiredExtra = rw.weight > 0.68 ? 2 : rng() > 0.35 ? 2 : 1;
+    // Reduced connecting lines by ~25-30%: keep clean primary flow, fewer overlapping cross-filaments
+    const desiredExtra = rw.weight > 0.68 ? 1 : rng() > 0.22 ? 1 : 0;
     const candidates: { idx: number; dist: number }[] = [];
     for (let j = Math.max(0, i - 10); j < i - 1; j++) {
       if (rw.timeMs - rawWords[j].endMs > RETENTION_MS * 0.78) continue;
@@ -364,7 +386,8 @@ function computeNodeRetentionAlpha(
   const ageSinceStart = positionMs - node.timeMs;
   if (ageSinceStart < 0) return 0;
 
-  const birthFade = Math.min(1, ageSinceStart / 160);
+  // Immediate crisp vocal onset (>= 78% right on word timestamp, 100% within 40ms)
+  const birthFade = Math.min(1, 0.78 + (ageSinceStart / 40) * 0.22);
   const ageSinceEnd = Math.max(0, positionMs - node.endMs);
   const fadeStart = RETENTION_MS - FADE_SPAN_MS;
   let timeFade = 1;
@@ -373,8 +396,8 @@ function computeNodeRetentionAlpha(
   }
 
   let rankFade = 1;
-  if (rankFromLatest >= MAX_VISIBLE_WORDS - 4) {
-    rankFade = Math.max(0, (MAX_VISIBLE_WORDS - rankFromLatest) / 4);
+  if (rankFromLatest >= MAX_VISIBLE_WORDS - 2) {
+    rankFade = Math.max(0, (MAX_VISIBLE_WORDS - rankFromLatest) / 2);
   }
 
   return birthFade * timeFade * rankFade;
@@ -485,7 +508,7 @@ class WordTextureCache {
       width,
       height,
       aspect: width / height,
-      worldHeight: 0.96,
+      worldHeight: 1.056, // +10% word size increase (0.96 -> 1.056)
       lastUsed: ++this.stamp,
       refs: 1,
     };
@@ -537,9 +560,10 @@ const WORD_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     float depthDelta = abs(vViewDist - uFocusDist);
-    float coc = clamp((depthDelta - 3.2) * 0.14, 0.0, 1.0);
-    coc = mix(coc, 0.0, uActiveMix * 0.94);
-    float totalBlur = max(coc * 8.5, uBirthBlur * 5.5);
+    // Shallow cinematic DOF: razor-sharp on the focal plane, strong soft bokeh blur on surrounding words
+    float coc = clamp((depthDelta - 0.55) * 0.42, 0.0, 1.0);
+    coc = mix(coc, 0.0, uActiveMix * 0.99);
+    float totalBlur = max(coc * 12.0, uBirthBlur * 2.2);
 
     // 1 texture read when sharp; 5-tap rotated bokeh only when out-of-focus or spawning
     float mask = texture2D(uMap, vUv).a;
@@ -554,19 +578,19 @@ const WORD_FRAGMENT_SHADER = /* glsl */ `
 
     if (mask < 0.006 || uOpacity <= 0.002) discard;
 
-    // Separate crisp glyph core from pre-baked soft outer aura
-    float core = smoothstep(0.42, 0.88, mask);
-    float halo = clamp(mask - core * 0.72, 0.0, 1.0);
+    // Separate crisp bold glyph core from restrained outer purple aura
+    float core = smoothstep(0.36, 0.78, mask);
+    float halo = clamp(mask - core * 0.85, 0.0, 1.0);
 
-    vec3 suspendedCore = vec3(0.88, 0.82, 1.0);
-    vec3 activeCore = vec3(1.55, 1.48, 1.85);
+    vec3 suspendedCore = vec3(0.72, 0.65, 0.90);
+    vec3 activeCore = vec3(1.04, 1.00, 1.14);
     vec3 coreColor = mix(suspendedCore, activeCore, uActiveMix);
 
-    vec3 haloColor = mix(vec3(0.54, 0.28, 0.98), vec3(0.82, 0.56, 1.38), uActiveMix);
-    float depthDim = 1.0 - coc * 0.25;
+    vec3 haloColor = mix(vec3(0.36, 0.16, 0.76), vec3(0.62, 0.34, 1.02), uActiveMix);
+    float depthDim = 1.0 - coc * 0.56;
 
-    float outAlpha = clamp(core + halo * 0.85, 0.0, 1.0) * uOpacity * depthDim;
-    vec3 outRgb = (coreColor * core + haloColor * halo * 1.15) * uOpacity * depthDim;
+    float outAlpha = clamp(core + halo * 0.52, 0.0, 1.0) * uOpacity * depthDim;
+    vec3 outRgb = (coreColor * core + haloColor * halo * 0.65) * uOpacity * depthDim;
 
     gl_FragColor = vec4(outRgb, outAlpha);
     #include <tonemapping_fragment>
@@ -647,6 +671,15 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
     }
 
     const nowMs = posMsRef.current;
+    if (nowMs < node.timeMs) {
+      // Pre-warmed upcoming word: keep GPU texture hot in memory but draw zero pixels until vocal onset.
+      group.visible = false;
+      mat.uniforms.uOpacity.value = 0;
+      activeMixRef.current = 0;
+      return;
+    }
+    group.visible = true;
+
     const elapsedS = state.clock.elapsedTime;
     const safeDt = Math.min(dt, 0.05);
 
@@ -655,14 +688,18 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
 
     group.quaternion.copy(state.camera.quaternion);
     if (motionScale > 0.001) {
-      group.rotateX(node.tilt.x + Math.sin(elapsedS * 0.5 + node.driftPhase) * 0.03 * motionScale);
-      group.rotateY(node.tilt.y + Math.cos(elapsedS * 0.4 + node.driftPhase) * 0.04 * motionScale);
-      group.rotateZ(node.tilt.z);
+      group.rotateX(node.tilt.x * 0.45 + Math.sin(elapsedS * 0.45 + node.driftPhase) * 0.015 * motionScale);
+      group.rotateY(node.tilt.y * 0.45 + Math.cos(elapsedS * 0.35 + node.driftPhase) * 0.02 * motionScale);
+      group.rotateZ(node.tilt.z * 0.4);
     }
 
+    const ageMs = Math.max(0, nowMs - node.timeMs);
     const isActive = activeIdxRef.current === node.index;
     const targetActive = isActive ? 1 : 0;
-    const lerpRate = isActive ? 14 : 5;
+    if (isActive && ageMs < 40 && activeMixRef.current < 0.72) {
+      activeMixRef.current = 0.72;
+    }
+    const lerpRate = isActive ? 32 : 8;
     activeMixRef.current = THREE.MathUtils.damp(
       activeMixRef.current,
       targetActive,
@@ -670,23 +707,23 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
       safeDt
     );
 
-    const ageMs = Math.max(0, nowMs - node.timeMs);
-    const birthT = Math.min(1, ageMs / 340);
+    const birthT = Math.min(1, ageMs / 75);
     const c1 = 1.45;
     const c3 = c1 + 1;
     const birthEase =
       birthT >= 1
         ? 1
         : 1 + c3 * Math.pow(birthT - 1, 3) + c1 * Math.pow(birthT - 1, 2);
-    const birthScale = motionScale > 0.001 ? THREE.MathUtils.lerp(0.45, 1, birthEase) : 1;
+    const birthScale = motionScale > 0.001 ? THREE.MathUtils.lerp(0.90, 1, birthEase) : 1;
 
     const latestIdx = Math.max(node.index, activeIdxRef.current);
     const rank = Math.max(0, latestIdx - node.index);
     const retentionAlpha = computeNodeRetentionAlpha(node, nowMs, rank);
-    const baseOpacity = THREE.MathUtils.lerp(0.68, 1.0, activeMixRef.current);
+    // Dramatically attenuate inactive surrounding words so the active lyric commands focus
+    const baseOpacity = THREE.MathUtils.lerp(0.14, 1.0, activeMixRef.current);
 
-    const weightBoost = 0.88 + node.weight * 0.28;
-    const activeBoost = THREE.MathUtils.lerp(0.94, 1.26, activeMixRef.current);
+    const weightBoost = 0.90 + node.weight * 0.24;
+    const activeBoost = THREE.MathUtils.lerp(0.62, 1.38, activeMixRef.current);
     const h = entry.worldHeight * fontScale * weightBoost * activeBoost * birthScale;
     const w = h * entry.aspect;
     group.scale.set(w, h, 1);
@@ -694,7 +731,7 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
     const u = mat.uniforms;
     u.uOpacity.value = retentionAlpha * baseOpacity;
     u.uActiveMix.value = activeMixRef.current;
-    u.uBirthBlur.value = motionScale > 0.001 ? Math.pow(1 - birthT, 2) : 0;
+    u.uBirthBlur.value = motionScale > 0.001 ? Math.pow(1 - birthT, 2) * 0.35 : 0;
     u.uFocusDist.value = focusDistRef.current;
   });
 
@@ -777,8 +814,8 @@ const CONN_FRAGMENT_SHADER = /* glsl */ `
     vec3 col = mix(outerPurple * halo, innerLavender, core * 0.85);
     col += hotWhite * (pulseWave * 0.55 + headFlare * 1.25) * core;
 
-    float baseVisibility = mix(0.46, 0.8, vIsPrimary);
-    float alpha = (core * 0.76 + halo * 0.26 + headFlare * 0.65)
+    float baseVisibility = mix(0.34, 0.72, vIsPrimary);
+    float alpha = (core * 0.72 + halo * 0.22 + headFlare * 0.62)
       * growMask
       * endTaper
       * vAlpha
@@ -846,6 +883,7 @@ function NeuralNetworkFilamentsAndBeads({
   nodes,
   visibleSlice,
   posMsRef,
+  latestIdxRef,
   activeIdxRef,
   focusDistRef,
   motionScale,
@@ -853,6 +891,7 @@ function NeuralNetworkFilamentsAndBeads({
   nodes: NeuralWordNodeDef[];
   visibleSlice: NeuralWordNodeDef[];
   posMsRef: React.MutableRefObject<number>;
+  latestIdxRef: React.MutableRefObject<number>;
   activeIdxRef: React.MutableRefObject<number>;
   focusDistRef: React.MutableRefObject<number>;
   motionScale: number;
@@ -980,10 +1019,7 @@ function NeuralNetworkFilamentsAndBeads({
   useFrame((state) => {
     const nowMs = posMsRef.current;
     const elapsedS = state.clock.elapsedTime;
-    const latestIdx =
-      visibleSlice.length > 0
-        ? visibleSlice[visibleSlice.length - 1].index
-        : -1;
+    const latestIdx = latestIdxRef.current;
     const activeIdx = activeIdxRef.current;
     const minVisibleIdx =
       visibleSlice.length > 0 ? visibleSlice[0].index : Number.MAX_SAFE_INTEGER;
@@ -1217,13 +1253,13 @@ interface BurstSlot {
 
 function WordSpawnBurstPool({
   nodes,
-  latestIdx,
+  latestIdxRef,
   particleIntensity,
   motionScale,
   focusDistRef,
 }: {
   nodes: NeuralWordNodeDef[];
-  latestIdx: number;
+  latestIdxRef: React.MutableRefObject<number>;
   particleIntensity: number;
   motionScale: number;
   focusDistRef: React.MutableRefObject<number>;
@@ -1280,44 +1316,45 @@ function WordSpawnBurstPool({
     for (let i = 0; i < slots.length; i++) slots[i].active = false;
   }, [nodes, slots]);
 
-  useEffect(() => {
+  useFrame((_, dt) => {
+    // Trigger spawn particles right inside useFrame on exact GPU frame of word onset
+    const latestIdx = latestIdxRef.current;
     const prev = prevLatestRef.current;
-    prevLatestRef.current = latestIdx;
-    if (latestIdx < 0 || particleIntensity <= 0.02) return;
-    if (prev < 0 || latestIdx <= prev || latestIdx - prev > 4) return;
+    if (latestIdx !== prev) {
+      prevLatestRef.current = latestIdx;
+      if (latestIdx >= 0 && particleIntensity > 0.02 && prev >= 0 && latestIdx > prev && latestIdx - prev <= 4) {
+        const perWord = Math.round(10 + particleIntensity * 12);
+        for (let wi = prev + 1; wi <= latestIdx; wi++) {
+          const node = nodes[wi];
+          if (!node) continue;
+          for (let p = 0; p < perWord; p++) {
+            const slot = slots[cursorRef.current];
+            cursorRef.current = (cursorRef.current + 1) % MAX_BURST_PARTICLES;
 
-    const perWord = Math.round(10 + particleIntensity * 12);
-    for (let wi = prev + 1; wi <= latestIdx; wi++) {
-      const node = nodes[wi];
-      if (!node) continue;
-      for (let p = 0; p < perWord; p++) {
-        const slot = slots[cursorRef.current];
-        cursorRef.current = (cursorRef.current + 1) % MAX_BURST_PARTICLES;
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            const speed = (0.7 + Math.random() * 1.8) * (0.65 + node.weight * 0.5);
 
-        const theta = Math.random() * Math.PI * 2;
-        const phi = Math.acos(2 * Math.random() - 1);
-        const speed = (0.7 + Math.random() * 1.8) * (0.65 + node.weight * 0.5);
-
-        slot.active = true;
-        slot.age = 0;
-        slot.life = 0.72 + Math.random() * 0.5;
-        slot.pos.set(
-          node.basePos.x + (Math.random() - 0.5) * 0.32,
-          node.basePos.y + (Math.random() - 0.5) * 0.18,
-          node.basePos.z + (Math.random() - 0.5) * 0.18
-        );
-        slot.vel.set(
-          Math.sin(phi) * Math.cos(theta) * speed * 1.25,
-          Math.sin(phi) * Math.sin(theta) * speed * 0.85,
-          Math.cos(phi) * speed
-        );
-        slot.size = 0.11 + Math.random() * 0.15;
-        slot.hot = Math.random() > 0.4 ? 1.0 : 0.45;
+            slot.active = true;
+            slot.age = 0;
+            slot.life = 0.72 + Math.random() * 0.5;
+            slot.pos.set(
+              node.basePos.x + (Math.random() - 0.5) * 0.32,
+              node.basePos.y + (Math.random() - 0.5) * 0.18,
+              node.basePos.z + (Math.random() - 0.5) * 0.18
+            );
+            slot.vel.set(
+              Math.sin(phi) * Math.cos(theta) * speed * 1.25,
+              Math.sin(phi) * Math.sin(theta) * speed * 0.85,
+              Math.cos(phi) * speed
+            );
+            slot.size = 0.11 + Math.random() * 0.15;
+            slot.hot = Math.random() > 0.4 ? 1.0 : 0.45;
+          }
+        }
       }
     }
-  }, [latestIdx, nodes, particleIntensity, slots]);
 
-  useFrame((_, dt) => {
     if (matRef.current) {
       matRef.current.uniforms.uFocusDist.value = focusDistRef.current;
     }
@@ -1500,14 +1537,14 @@ const NEBULA_LAYERS = [
 function PitchBlackAtmosphere({
   camTargetRef,
   focusDistRef,
-  latestIdx,
+  latestIdxRef,
   particleIntensity,
   effectsEnabled,
   motionScale,
 }: {
   camTargetRef: React.MutableRefObject<THREE.Vector3>;
   focusDistRef: React.MutableRefObject<number>;
-  latestIdx: number;
+  latestIdxRef: React.MutableRefObject<number>;
   particleIntensity: number;
   effectsEnabled: boolean;
   motionScale: number;
@@ -1516,14 +1553,7 @@ function PitchBlackAtmosphere({
   const dustMatRef = useRef<THREE.ShaderMaterial>(null);
   const nebulaMatRefs = useRef<(THREE.ShaderMaterial | null)[]>([null, null, null]);
   const pulseRef = useRef(0);
-  const prevIdxRef = useRef(latestIdx);
-
-  useEffect(() => {
-    if (latestIdx !== prevIdxRef.current && latestIdx >= 0) {
-      prevIdxRef.current = latestIdx;
-      pulseRef.current = 1.0;
-    }
-  }, [latestIdx]);
+  const prevIdxRef = useRef(latestIdxRef.current);
 
   const { dustGeo, dustInitialUniforms, nebulaGeo, nebulaInitialUniforms } = useMemo(() => {
     const rng = createRng(48271);
@@ -1579,6 +1609,11 @@ function PitchBlackAtmosphere({
 
   useFrame((state, dt) => {
     const safeDt = Math.min(dt, 0.05);
+    const liveLatest = latestIdxRef.current;
+    if (liveLatest !== prevIdxRef.current && liveLatest >= 0) {
+      prevIdxRef.current = liveLatest;
+      pulseRef.current = 1.0;
+    }
     pulseRef.current = Math.max(0, pulseRef.current - safeDt * 1.4);
 
     if (dustMatRef.current) {
@@ -1655,102 +1690,136 @@ function PitchBlackAtmosphere({
 function NeuralCameraRig({
   nodes,
   visibleSlice,
+  latestIdxRef,
   activeIdxRef,
   camTargetRef,
   focusDistRef,
+  fontScale,
   motionScale,
 }: {
   nodes: NeuralWordNodeDef[];
   visibleSlice: NeuralWordNodeDef[];
+  latestIdxRef: React.MutableRefObject<number>;
   activeIdxRef: React.MutableRefObject<number>;
   camTargetRef: React.MutableRefObject<THREE.Vector3>;
   focusDistRef: React.MutableRefObject<number>;
+  fontScale: number;
   motionScale: number;
 }) {
-  const { camera, pointer } = useThree();
+  const { camera, pointer, size } = useThree();
   const desiredTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
-  const desiredCamPos = useMemo(() => new THREE.Vector3(0, 0.6, 10), []);
+  const desiredCamPos = useMemo(() => new THREE.Vector3(0, 0.15, 3.8), []);
   const smoothTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const activePos = useMemo(() => new THREE.Vector3(0, 0, 0), []);
+  const prevNodePos = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const initializedRef = useRef(false);
+  const lastNodeIdxRef = useRef(-1);
+  const targetDampRef = useRef(5.8);
+  const camDampRef = useRef(4.8);
+  const arcPullbackRef = useRef(0);
 
   useEffect(() => {
     initializedRef.current = false;
+    lastNodeIdxRef.current = -1;
+    arcPullbackRef.current = 0;
   }, [nodes]);
 
   useFrame((state, dt) => {
     const safeDt = Math.min(dt, 0.05);
     const t = state.clock.elapsedTime;
-    const latestNode =
-      visibleSlice.length > 0 ? visibleSlice[visibleSlice.length - 1] : null;
+    const spawnedIdx = latestIdxRef.current;
     const activeNode =
       activeIdxRef.current >= 0 && nodes[activeIdxRef.current]
         ? nodes[activeIdxRef.current]
-        : latestNode;
+        : spawnedIdx >= 0 && nodes[spawnedIdx]
+        ? nodes[spawnedIdx]
+        : visibleSlice.length > 0
+        ? visibleSlice[0]
+        : null;
+
+    let framingDist = 3.6;
 
     if (activeNode) {
       computeDriftedPos(activeNode, t, motionScale, activePos);
+      // Prioritize exact centering on the active word rather than averaging trailing words
+      desiredTarget.copy(activePos);
 
-      let tailX = 0;
-      let tailY = 0;
-      let tailZ = 0;
-      const tailCount = Math.min(4, visibleSlice.length);
-      for (let i = 0; i < tailCount; i++) {
-        const n = visibleSlice[visibleSlice.length - 1 - i];
-        tailX += n.basePos.x;
-        tailY += n.basePos.y;
-        tailZ += n.basePos.z;
+      // Distance-adaptive intelligent camera choreography on word transition
+      if (activeNode.index !== lastNodeIdxRef.current) {
+        if (lastNodeIdxRef.current >= 0 && initializedRef.current) {
+          const jumpDist = prevNodePos.distanceTo(activePos);
+          if (jumpDist < 2.6) {
+            // Nearby consecutive word: short, silky, minimal acceleration
+            targetDampRef.current = 6.5;
+            camDampRef.current = 5.4;
+          } else if (jumpDist < 5.0) {
+            // Medium step: smooth cinematic pan
+            targetDampRef.current = 5.2;
+            camDampRef.current = 4.4;
+            arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.45 * motionScale);
+          } else {
+            // Distant phrase leap: dramatic dolly sweep arc settling into tight close-up
+            targetDampRef.current = 5.8;
+            camDampRef.current = 4.6;
+            arcPullbackRef.current = Math.max(arcPullbackRef.current, 1.35 * motionScale);
+          }
+        }
+        prevNodePos.copy(activePos);
+        lastNodeIdxRef.current = activeNode.index;
       }
-      if (tailCount > 0) {
-        desiredTarget.set(
-          THREE.MathUtils.lerp(tailX / tailCount, activePos.x, 0.72),
-          THREE.MathUtils.lerp(tailY / tailCount, activePos.y, 0.72),
-          THREE.MathUtils.lerp(tailZ / tailCount, activePos.z, 0.76)
-        );
-      } else {
-        desiredTarget.copy(activePos);
-      }
+
+      // Dynamic anti-crop close-up framing for FOV=32° based on word length & viewport aspect
+      const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(32 * 0.5));
+      const viewAspect = Math.max(0.65, size.width / Math.max(1, size.height));
+      const activeWorldH = 1.056 * fontScale * (0.90 + activeNode.weight * 0.24) * 1.38;
+      const estAspect = Math.max(1.35, activeNode.text.length * 0.54 + 0.72);
+      const estWordW = activeWorldH * estAspect;
+      const distForWidth = estWordW / (0.78 * 2 * tanHalfFov * viewAspect);
+      const distForHeight = activeWorldH / (0.66 * 2 * tanHalfFov);
+      framingDist = THREE.MathUtils.clamp(Math.max(3.35, distForWidth, distForHeight), 3.35, 8.2);
     } else {
       desiredTarget.set(0, 0, 0);
       activePos.set(0, 0, 0);
     }
 
-    if (!initializedRef.current || smoothTarget.distanceTo(desiredTarget) > 24) {
+    arcPullbackRef.current = THREE.MathUtils.damp(arcPullbackRef.current, 0, 4.2, safeDt);
+
+    if (!initializedRef.current || smoothTarget.distanceTo(desiredTarget) > 28) {
       smoothTarget.copy(desiredTarget);
       camera.position.set(
-        desiredTarget.x + 1.4,
-        desiredTarget.y + 0.55,
-        desiredTarget.z + 9.4
+        desiredTarget.x + 0.14,
+        desiredTarget.y + 0.08,
+        desiredTarget.z + framingDist
       );
       initializedRef.current = true;
     } else {
-      smoothTarget.x = THREE.MathUtils.damp(smoothTarget.x, desiredTarget.x, 2.2, safeDt);
-      smoothTarget.y = THREE.MathUtils.damp(smoothTarget.y, desiredTarget.y, 2.2, safeDt);
-      smoothTarget.z = THREE.MathUtils.damp(smoothTarget.z, desiredTarget.z, 2.0, safeDt);
+      const td = targetDampRef.current;
+      smoothTarget.x = THREE.MathUtils.damp(smoothTarget.x, desiredTarget.x, td, safeDt);
+      smoothTarget.y = THREE.MathUtils.damp(smoothTarget.y, desiredTarget.y, td, safeDt);
+      smoothTarget.z = THREE.MathUtils.damp(smoothTarget.z, desiredTarget.z, td, safeDt);
     }
 
-    const orbitX =
+    // Minimal serene breathing + gentle pointer parallax (zero distracting shake)
+    const microX =
       motionScale > 0.001
-        ? Math.sin(t * 0.19) * 2.15 * motionScale + pointer.x * 0.75 * motionScale
-        : 0.9;
-    const orbitY =
+        ? Math.sin(t * 0.35) * 0.14 * motionScale + pointer.x * 0.16 * motionScale
+        : 0;
+    const microY =
       motionScale > 0.001
-        ? Math.cos(t * 0.14) * 1.05 * motionScale + pointer.y * 0.5 * motionScale
-        : 0.35;
-    const orbitZ =
-      motionScale > 0.001
-        ? 9.2 + Math.sin(t * 0.11) * 1.15 * motionScale
-        : 9.2;
+        ? Math.cos(t * 0.27) * 0.08 * motionScale + pointer.y * 0.10 * motionScale
+        : 0;
+    const closeZ = framingDist + arcPullbackRef.current;
 
     desiredCamPos.set(
-      smoothTarget.x + orbitX,
-      smoothTarget.y + orbitY,
-      smoothTarget.z + orbitZ
+      smoothTarget.x + microX,
+      smoothTarget.y + microY,
+      smoothTarget.z + closeZ
     );
 
-    camera.position.x = THREE.MathUtils.damp(camera.position.x, desiredCamPos.x, 2.6, safeDt);
-    camera.position.y = THREE.MathUtils.damp(camera.position.y, desiredCamPos.y, 2.6, safeDt);
-    camera.position.z = THREE.MathUtils.damp(camera.position.z, desiredCamPos.z, 2.4, safeDt);
+    const cd = camDampRef.current;
+    camera.position.x = THREE.MathUtils.damp(camera.position.x, desiredCamPos.x, cd, safeDt);
+    camera.position.y = THREE.MathUtils.damp(camera.position.y, desiredCamPos.y, cd, safeDt);
+    camera.position.z = THREE.MathUtils.damp(camera.position.z, desiredCamPos.z, cd, safeDt);
     camera.lookAt(smoothTarget);
 
     camTargetRef.current.copy(smoothTarget);
@@ -1761,12 +1830,88 @@ function NeuralCameraRig({
     focusDistRef.current = THREE.MathUtils.damp(
       focusDistRef.current,
       targetFocusDist,
-      5.0,
+      16.0,
       safeDt
     );
   });
 
   return null;
+}
+
+function AudioClockDriver({
+  nodes,
+  playbackClockRef,
+  fallbackPosMsRef,
+  offsetMs,
+  posMsRef,
+  latestIdxRef,
+  activeIdxRef,
+  sliceSigRef,
+  onSliceSigChange,
+}: {
+  nodes: NeuralWordNodeDef[];
+  playbackClockRef?: React.MutableRefObject<PlaybackClock>;
+  fallbackPosMsRef: React.MutableRefObject<number>;
+  offsetMs: number;
+  posMsRef: React.MutableRefObject<number>;
+  latestIdxRef: React.MutableRefObject<number>;
+  activeIdxRef: React.MutableRefObject<number>;
+  sliceSigRef: React.MutableRefObject<string>;
+  onSliceSigChange: (nextSig: string) => void;
+}) {
+  useFrame(() => {
+    const rawMs = playbackClockRef
+      ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + offsetMs)
+      : fallbackPosMsRef.current;
+
+    posMsRef.current = rawMs;
+    const latestIdx = getLatestSpawnedIndex(nodes, rawMs);
+    latestIdxRef.current = latestIdx;
+
+    let activeIdx = -1;
+    if (latestIdx >= 0 && nodes[latestIdx]) {
+      const latest = nodes[latestIdx];
+      const next = nodes[latestIdx + 1];
+      const cutoff = Math.min(
+        next ? next.timeMs : Number.MAX_SAFE_INTEGER,
+        latest.endMs + 600
+      );
+      if (rawMs < cutoff) {
+        activeIdx = latestIdx;
+      }
+    }
+    activeIdxRef.current = activeIdx;
+
+    const sig = computeWindowSignature(nodes, rawMs, latestIdx);
+    if (sig !== sliceSigRef.current) {
+      sliceSigRef.current = sig;
+      onSliceSigChange(sig);
+    }
+  }, -1);
+
+  return null;
+}
+
+function computeWindowSignature(
+  nodes: NeuralWordNodeDef[],
+  posMs: number,
+  latestIdx: number
+): string {
+  if (nodes.length === 0) return "empty";
+  if (latestIdx < 0) {
+    // Pre-warm first 2 words silently before intro finishes so word #0 spawns with 0ms texture stutter
+    const prewarmEnd = Math.min(nodes.length - 1, PREWARM_AHEAD_WORDS - 1);
+    return `0:${prewarmEnd}`;
+  }
+  let firstIdx = Math.max(0, latestIdx - MAX_VISIBLE_WORDS + 1);
+  while (firstIdx <= latestIdx) {
+    const n = nodes[firstIdx];
+    const rank = latestIdx - firstIdx;
+    if (computeNodeRetentionAlpha(n, posMs, rank) > 0.01) break;
+    firstIdx++;
+  }
+  const lastIdx = Math.min(nodes.length - 1, latestIdx + PREWARM_AHEAD_WORDS);
+  return `${firstIdx}:${lastIdx}`;
 }
 
 function NeuralPostFX() {
@@ -1784,9 +1929,9 @@ function NeuralPostFX() {
     comp.addPass(
       new UnrealBloomPass(
         new THREE.Vector2(size.width, size.height),
-        0.42,
-        0.55,
-        0.84
+        0.24,
+        0.40,
+        0.92
       )
     );
     comp.addPass(new OutputPass());
@@ -1834,24 +1979,34 @@ function SceneInvalidator({
 const NeuralSceneContent = memo(function NeuralSceneContent({
   nodes,
   visibleSlice,
-  latestIdx,
+  playbackClockRef,
+  fallbackPosMsRef,
   posMsRef,
+  latestIdxRef,
   activeIdxRef,
+  sliceSigRef,
+  onSliceSigChange,
   settings,
   reducedMotion,
   shouldAnimate,
+  pausedKey,
 }: {
   nodes: NeuralWordNodeDef[];
   visibleSlice: NeuralWordNodeDef[];
-  latestIdx: number;
+  playbackClockRef?: React.MutableRefObject<PlaybackClock>;
+  fallbackPosMsRef: React.MutableRefObject<number>;
   posMsRef: React.MutableRefObject<number>;
+  latestIdxRef: React.MutableRefObject<number>;
   activeIdxRef: React.MutableRefObject<number>;
+  sliceSigRef: React.MutableRefObject<string>;
+  onSliceSigChange: (nextSig: string) => void;
   settings: AppSettings;
   reducedMotion: boolean;
   shouldAnimate: boolean;
+  pausedKey: string;
 }) {
   const camTargetRef = useRef(new THREE.Vector3());
-  const focusDistRef = useRef(9.2);
+  const focusDistRef = useRef(3.6);
   const texCache = useMemo(() => new WordTextureCache(), []);
 
   useEffect(() => {
@@ -1865,25 +2020,39 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
       ? 0.65
       : 1.0;
   const motionScale = reducedMotion ? 0 : intensityMul;
-  const invalidatorKey = `${latestIdx}-${visibleSlice.length}-${settings.fontScale}-${settings.visualEffectsEnabled}-${shouldAnimate}`;
+  const invalidatorKey = `${visibleSlice.length}-${settings.fontScale}-${settings.visualEffectsEnabled}-${shouldAnimate}-${pausedKey}`;
 
   return (
     <>
       <color attach="background" args={["#000000"]} />
 
+      <AudioClockDriver
+        nodes={nodes}
+        playbackClockRef={playbackClockRef}
+        fallbackPosMsRef={fallbackPosMsRef}
+        offsetMs={settings.lyricOffsetMs ?? 0}
+        posMsRef={posMsRef}
+        latestIdxRef={latestIdxRef}
+        activeIdxRef={activeIdxRef}
+        sliceSigRef={sliceSigRef}
+        onSliceSigChange={onSliceSigChange}
+      />
+
       <NeuralCameraRig
         nodes={nodes}
         visibleSlice={visibleSlice}
+        latestIdxRef={latestIdxRef}
         activeIdxRef={activeIdxRef}
         camTargetRef={camTargetRef}
         focusDistRef={focusDistRef}
+        fontScale={settings.fontScale}
         motionScale={motionScale}
       />
 
       <PitchBlackAtmosphere
         camTargetRef={camTargetRef}
         focusDistRef={focusDistRef}
-        latestIdx={latestIdx}
+        latestIdxRef={latestIdxRef}
         particleIntensity={settings.particleIntensity}
         effectsEnabled={settings.visualEffectsEnabled}
         motionScale={motionScale}
@@ -1893,6 +2062,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
         nodes={nodes}
         visibleSlice={visibleSlice}
         posMsRef={posMsRef}
+        latestIdxRef={latestIdxRef}
         activeIdxRef={activeIdxRef}
         focusDistRef={focusDistRef}
         motionScale={motionScale}
@@ -1900,7 +2070,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
 
       <WordSpawnBurstPool
         nodes={nodes}
-        latestIdx={latestIdx}
+        latestIdxRef={latestIdxRef}
         particleIntensity={settings.particleIntensity}
         motionScale={motionScale}
         focusDistRef={focusDistRef}
@@ -1944,13 +2114,13 @@ function NeuralFallbackStage({
   return (
     <div className="flex h-full w-full flex-col items-center justify-center bg-black px-6 text-center">
       {prev && (
-        <span className="mb-3 text-lg font-normal tracking-wide text-purple-200/35">
+        <span className="mb-3 text-xl font-normal tracking-wide text-purple-200/35">
           {prev.text}
         </span>
       )}
       {current ? (
         <span
-          className="text-4xl font-medium tracking-tight text-white sm:text-6xl"
+          className="text-[2.5rem] font-medium tracking-tight text-white sm:text-[4.125rem]"
           style={{
             textShadow:
               "0 0 28px rgba(192, 132, 252, 0.75), 0 0 60px rgba(126, 34, 206, 0.45)",
@@ -1972,6 +2142,7 @@ function NeuralFallbackStage({
 export default function NeuralConstellationMode({
   playback,
   positionMs,
+  playbackClockRef,
   lyrics,
   settings,
   isVisible = true,
@@ -1988,36 +2159,42 @@ export default function NeuralConstellationMode({
     [lyrics, trackSeed]
   );
 
-  const posMsRef = useRef<number>(positionMs);
-  posMsRef.current = positionMs;
+  const fallbackPosMsRef = useRef<number>(positionMs);
+  fallbackPosMsRef.current = positionMs;
 
-  const latestIdx = getLatestSpawnedIndex(nodes, positionMs);
-  const activeIdx = useMemo(() => {
-    if (latestIdx < 0 || !nodes[latestIdx]) return -1;
-    const latest = nodes[latestIdx];
-    const next = nodes[latestIdx + 1];
-    const cutoff = Math.min(
-      next ? next.timeMs : Number.MAX_SAFE_INTEGER,
-      latest.endMs + 600
-    );
-    return positionMs < cutoff ? latestIdx : -1;
-  }, [latestIdx, nodes, positionMs]);
+  const initialPosMs = playbackClockRef
+    ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + (settings.lyricOffsetMs ?? 0))
+    : positionMs;
+  const posMsRef = useRef<number>(initialPosMs);
+  const latestIdxRef = useRef<number>(getLatestSpawnedIndex(nodes, initialPosMs));
+  const activeIdxRef = useRef<number>(latestIdxRef.current);
 
-  const activeIdxRef = useRef<number>(activeIdx);
-  activeIdxRef.current = activeIdx;
+  const initialSig = computeWindowSignature(nodes, initialPosMs, latestIdxRef.current);
+  const [windowSignature, setWindowSignature] = useState<string>(initialSig);
+  const sliceSigRef = useRef<string>(initialSig);
 
-  // Compute active window of ALREADY-SPAWNED words only (never upcoming words!)
-  const windowSignature = useMemo(() => {
-    if (latestIdx < 0) return "empty";
-    let firstIdx = Math.max(0, latestIdx - MAX_VISIBLE_WORDS + 1);
-    while (firstIdx <= latestIdx) {
-      const n = nodes[firstIdx];
-      const rank = latestIdx - firstIdx;
-      if (computeNodeRetentionAlpha(n, positionMs, rank) > 0.01) break;
-      firstIdx++;
+  // Sync immediately when tracks change, paused seeks happen, or lyricOffsetMs adjusts
+  useEffect(() => {
+    const syncMs = playbackClockRef
+      ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + (settings.lyricOffsetMs ?? 0))
+      : positionMs;
+    posMsRef.current = syncMs;
+    const latest = getLatestSpawnedIndex(nodes, syncMs);
+    latestIdxRef.current = latest;
+
+    let active = -1;
+    if (latest >= 0 && nodes[latest]) {
+      const n = nodes[latest];
+      const nxt = nodes[latest + 1];
+      const cutoff = Math.min(nxt ? nxt.timeMs : Number.MAX_SAFE_INTEGER, n.endMs + 600);
+      if (syncMs < cutoff) active = latest;
     }
-    return `${firstIdx}:${latestIdx}`;
-  }, [latestIdx, nodes, positionMs]);
+    activeIdxRef.current = active;
+
+    const nextSig = computeWindowSignature(nodes, syncMs, latest);
+    sliceSigRef.current = nextSig;
+    setWindowSignature(nextSig);
+  }, [nodes, playbackClockRef, settings.lyricOffsetMs, shouldAnimate ? 0 : positionMs]);
 
   const visibleSlice = useMemo(() => {
     if (windowSignature === "empty") return [];
@@ -2041,7 +2218,7 @@ export default function NeuralConstellationMode({
         <Canvas
           dpr={[1, 1.5]}
           frameloop={shouldAnimate ? "always" : "demand"}
-          camera={{ position: [0, 0.5, 9.5], fov: 46, near: 0.1, far: 160 }}
+          camera={{ position: [0, 0.15, 3.8], fov: 32, near: 0.1, far: 160 }}
           gl={{
             antialias: true,
             alpha: false,
@@ -2051,12 +2228,17 @@ export default function NeuralConstellationMode({
           <NeuralSceneContent
             nodes={nodes}
             visibleSlice={visibleSlice}
-            latestIdx={latestIdx}
+            playbackClockRef={playbackClockRef}
+            fallbackPosMsRef={fallbackPosMsRef}
             posMsRef={posMsRef}
+            latestIdxRef={latestIdxRef}
             activeIdxRef={activeIdxRef}
+            sliceSigRef={sliceSigRef}
+            onSliceSigChange={setWindowSignature}
             settings={settings}
             reducedMotion={effectiveReducedMotion}
             shouldAnimate={shouldAnimate}
+            pausedKey={shouldAnimate ? "live" : `${Math.round(positionMs)}`}
           />
         </Canvas>
       </div>

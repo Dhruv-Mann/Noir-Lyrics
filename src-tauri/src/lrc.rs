@@ -339,7 +339,7 @@ fn normalize_whitespace(s: &str) -> String {
     out
 }
 
-fn synthesize_proportional_words(
+pub(crate) fn synthesize_proportional_words(
     normalized_text: &str,
     line_time_ms: u64,
     line_end_ms: u64,
@@ -349,8 +349,10 @@ fn synthesize_proportional_words(
         return Vec::new();
     }
 
-    // Cap synthetic word spread at 10s so instrumental pauses don't stretch a short phrase unnaturally.
-    let synth_end_ms = line_end_ms.min(line_time_ms.saturating_add(10_000));
+    // Bound synthetic word spread by natural singing cadence (520ms/word, clamped 1.6s–5.5s)
+    // so sparse LRC lines before instrumental breaks don't drag words seconds behind vocals.
+    let estimated_sung_span = (tokens.len() as u64).saturating_mul(520).clamp(1_600, 5_500);
+    let synth_end_ms = line_end_ms.min(line_time_ms.saturating_add(estimated_sung_span));
     let total_span = synth_end_ms.saturating_sub(line_time_ms);
 
     let weights: Vec<usize> = tokens
@@ -390,6 +392,13 @@ fn synthesize_proportional_words(
     }
 
     words
+}
+
+/// Returns `true` when at least one word carries authentic non-estimated vocal timing.
+pub fn has_native_word_sync(lines: &[LyricLine]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.words.iter().any(|w| !w.is_estimated))
 }
 
 #[cfg(test)]
