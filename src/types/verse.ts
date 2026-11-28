@@ -2,7 +2,7 @@ export type PlaybackSource = "demo" | "systemMedia" | "spotify" | "appleMusic";
 
 export type PreferSource = "auto" | "demo" | "system" | "spotify" | "apple_music";
 
-export type VisualMode = "retro" | "neural";
+export type VisualMode = "neural";
 
 export type CinematicIntensity = "low" | "medium" | "insane";
 

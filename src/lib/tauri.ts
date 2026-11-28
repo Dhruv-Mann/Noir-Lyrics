@@ -17,7 +17,7 @@ import type {
 } from "../types/verse";
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  visualMode: "retro",
+  visualMode: "neural",
   theme: "dark",
   animationIntensity: 1.0,
   cinematicIntensity: "medium",

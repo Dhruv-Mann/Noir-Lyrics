@@ -394,6 +394,8 @@ pub fn run() {
             let storage = Arc::new(Storage::new(db_path)?);
             let initial_settings = storage.load_settings()?;
             let http = Client::builder()
+                .pool_max_idle_per_host(2)
+                .tcp_keepalive(std::time::Duration::from_secs(30))
                 .build()
                 .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 

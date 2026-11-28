@@ -1,5 +1,35 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cheaply cloneable UTF-8 string (`O(1)` refcount bump) that serializes transparently as a JSON string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedStr(pub Arc<str>);
+
+impl From<String> for SharedStr {
+    fn from(s: String) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(s: &str) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl Serialize for SharedStr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self(Arc::from(s)))
+    }
+}
 
 /// Active playback source reported to the frontend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +54,7 @@ pub struct PlaybackState {
     pub duration_ms: u64,
     pub position_ms: u64,
     pub artwork_url: Option<String>,
-    pub artwork_base64: Option<String>,
+    pub artwork_base64: Option<SharedStr>,
     pub timestamp_unix_ms: u64,
     pub source_app: Option<String>,
     pub status_message: Option<String>,
@@ -83,6 +113,7 @@ pub struct LyricsResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    #[serde(default = "default_visual_mode")]
     pub visual_mode: String,
     pub theme: String,
     pub animation_intensity: f32,
@@ -99,6 +130,10 @@ pub struct AppSettings {
     pub particle_intensity: f32,
     #[serde(default = "default_visual_effects_enabled")]
     pub visual_effects_enabled: bool,
+}
+
+fn default_visual_mode() -> String {
+    "neural".to_string()
 }
 
 fn default_cinematic_intensity() -> String {
@@ -122,7 +157,7 @@ impl Default for AppSettings {
             .unwrap_or_default();
 
         Self {
-            visual_mode: "kinetic".to_string(),
+            visual_mode: default_visual_mode(),
             theme: "dark".to_string(),
             animation_intensity: 1.0,
             reduced_motion: false,
@@ -176,4 +211,27 @@ pub fn unix_timestamp_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_str_serializes_as_plain_json_string() {
+        let s = SharedStr::from("data:image/png;base64,AAA");
+        let json = serde_json::to_string(&s).expect("serialize");
+        assert_eq!(json, "\"data:image/png;base64,AAA\"");
+        let back: SharedStr = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn default_settings_use_neural_mode() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.visual_mode, "neural");
+        assert_eq!(defaults.cinematic_intensity, "medium");
+        assert_eq!(defaults.particle_intensity, 0.75);
+        assert!(defaults.visual_effects_enabled);
+    }
 }

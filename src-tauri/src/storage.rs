@@ -42,8 +42,10 @@ impl Storage {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -2000;
+            PRAGMA busy_timeout = 2000;
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 json TEXT NOT NULL
@@ -231,12 +233,9 @@ impl Storage {
     }
 }
 
-pub fn normalize_visual_mode(mode: &str) -> String {
-    let trimmed = mode.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "kinetic" | "neural" | "constellation" | "waveform" | "prism" | "saturn" => trimmed,
-        "" | "cinematic" | "minimal" | "immersive" | _ => "kinetic".to_string(),
-    }
+/// Normalizes any persisted/incoming visual mode to the single supported Neural Constellation mode (`"neural"`).
+pub fn normalize_visual_mode(_mode: &str) -> String {
+    "neural".to_string()
 }
 
 /// Resolves the database path inside the app data directory (`verse.db`).
@@ -253,14 +252,14 @@ mod tests {
     fn settings_roundtrip_works() {
         let storage = Storage::in_memory().expect("in-memory db");
         let defaults = storage.load_settings().expect("load defaults");
-        assert_eq!(defaults.visual_mode, "kinetic");
+        assert_eq!(defaults.visual_mode, "neural");
         assert_eq!(defaults.prefer_source, "auto");
         assert_eq!(defaults.cinematic_intensity, "medium");
         assert_eq!(defaults.particle_intensity, 0.75);
         assert!(defaults.visual_effects_enabled);
 
         let mut custom = defaults;
-        custom.visual_mode = "constellation".to_string();
+        custom.visual_mode = "neural".to_string();
         custom.font_scale = 1.25;
         custom.prefer_source = "apple_music".to_string();
         custom.cinematic_intensity = "insane".to_string();
@@ -269,7 +268,7 @@ mod tests {
         storage.save_settings(&custom).expect("save settings");
 
         let loaded = storage.load_settings().expect("reload settings");
-        assert_eq!(loaded.visual_mode, "constellation");
+        assert_eq!(loaded.visual_mode, "neural");
         assert_eq!(loaded.font_scale, 1.25);
         assert_eq!(loaded.prefer_source, "apple_music");
         assert_eq!(loaded.cinematic_intensity, "insane");
@@ -278,11 +277,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_migrate_to_kinetic_with_new_defaults() {
+    fn legacy_and_retro_settings_migrate_to_neural_with_new_defaults() {
         let storage = Storage::in_memory().expect("in-memory db");
         {
             let conn = storage.conn.lock().expect("lock");
-            let legacy_json = r#"{"visualMode":"cinematic","theme":"dark","preferSource":"auto"}"#;
+            let legacy_json = r#"{"visualMode":"retro","theme":"dark","preferSource":"auto"}"#;
             conn.execute(
                 "INSERT INTO settings (id, json) VALUES (1, ?1)",
                 params![legacy_json],
@@ -291,32 +290,29 @@ mod tests {
         }
 
         let loaded = storage.load_settings().expect("load legacy settings");
-        assert_eq!(loaded.visual_mode, "kinetic");
+        assert_eq!(loaded.visual_mode, "neural");
         assert_eq!(loaded.cinematic_intensity, "medium");
         assert_eq!(loaded.particle_intensity, 0.75);
         assert!(loaded.visual_effects_enabled);
 
-        for legacy_mode in ["minimal", "immersive", ""] {
-            let mut s = loaded.clone();
-            s.visual_mode = legacy_mode.to_string();
-            storage.save_settings(&s).expect("save legacy mode");
-            let migrated = storage.load_settings().expect("reload migrated");
-            assert_eq!(migrated.visual_mode, "kinetic");
-        }
-
-        for modern_mode in [
+        for legacy_mode in [
+            "retro",
+            "cinematic",
+            "minimal",
+            "immersive",
             "kinetic",
-            "neural",
             "constellation",
             "waveform",
             "prism",
             "saturn",
+            "",
+            "neural",
         ] {
             let mut s = loaded.clone();
-            s.visual_mode = modern_mode.to_string();
-            storage.save_settings(&s).expect("save modern mode");
-            let kept = storage.load_settings().expect("reload modern");
-            assert_eq!(kept.visual_mode, modern_mode);
+            s.visual_mode = legacy_mode.to_string();
+            storage.save_settings(&s).expect("save legacy mode");
+            let migrated = storage.load_settings().expect("reload migrated");
+            assert_eq!(migrated.visual_mode, "neural");
         }
     }
 

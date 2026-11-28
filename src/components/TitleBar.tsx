@@ -12,7 +12,6 @@ import {
   PinOff,
   SlidersHorizontal,
   Square,
-  Tv,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -45,14 +44,8 @@ interface TitleBarProps {
   onToggleSettings: () => void;
 }
 
-export function getModeIcon(id: VisualMode) {
-  switch (id) {
-    case "neural":
-      return Network;
-    case "retro":
-    default:
-      return Tv;
-  }
+export function getModeIcon(_id: VisualMode) {
+  return Network;
 }
 
 export function TitleBar({
@@ -187,7 +180,7 @@ export function TitleBar({
               aria-expanded={galleryOpen}
               aria-haspopup="dialog"
               onClick={() => setGalleryOpen((prev) => !prev)}
-              title="Open Visual Stage Gallery (Keys 1–2)"
+              title="Open Visual Stage Gallery (Key 1)"
               className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium tracking-wide transition-colors sm:px-3 ${
                 isLight
                   ? "text-zinc-900 hover:bg-black/5"
@@ -233,8 +226,8 @@ export function TitleBar({
               }`}
             >
               <div className="mb-1.5 flex items-center justify-between px-1.5 text-[10px] font-semibold uppercase tracking-[0.18em] opacity-55">
-                <span>Visual Stages</span>
-                <span className="font-time">1–{VISUAL_MODES.length}</span>
+                <span>Visual Stage</span>
+                <span className="font-time">1</span>
               </div>
               <div className="space-y-1">
                 {VISUAL_MODES.map((m) => {

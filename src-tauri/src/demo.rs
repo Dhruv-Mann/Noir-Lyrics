@@ -1,6 +1,6 @@
 use crate::lrc;
 use crate::models::{
-    unix_timestamp_ms, LyricsResult, LyricsStatus, PlaybackSource, PlaybackState,
+    unix_timestamp_ms, LyricsResult, LyricsStatus, PlaybackSource, PlaybackState, SharedStr,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::sync::Mutex;
@@ -143,12 +143,15 @@ struct DemoClock {
 /// Offline Demo Mode playback engine with wall-clock progression and bespoke SVG artwork.
 pub struct DemoPlayer {
     clock: Mutex<DemoClock>,
-    artworks: Vec<String>,
+    artworks: Vec<SharedStr>,
 }
 
 impl DemoPlayer {
     pub fn new() -> Self {
-        let artworks = DEMO_TRACKS.iter().map(render_svg_data_uri).collect();
+        let artworks = DEMO_TRACKS
+            .iter()
+            .map(|t| SharedStr::from(render_svg_data_uri(t)))
+            .collect();
         Self {
             clock: Mutex::new(DemoClock {
                 track_index: 0,

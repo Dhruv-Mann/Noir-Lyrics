@@ -125,7 +125,7 @@ export function DesktopContextMenu({
       }`}
     >
       <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] opacity-50">
-        Visual Stage (1–{VISUAL_MODES.length})
+        Visual Stage
       </div>
 
       <div className="grid grid-cols-2 gap-1 px-0.5 pb-0.5">

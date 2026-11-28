@@ -50,8 +50,7 @@ const SOURCE_OPTIONS: { id: PreferSource; label: string; hint: string }[] = [
 ];
 
 const SHORTCUTS = [
-  { keys: "1 – 2", action: "Retro Signal / Neural Constellation" },
-  { keys: "[ / ]", action: "Previous / Next Visual Stage" },
+  { keys: "1", action: "Neural Constellation" },
   { keys: "Space", action: "Play / Pause (Demo Mode)" },
   { keys: "N / P or ← / →", action: "Next / Previous Demo Track" },
   { keys: "F or F11", action: "Toggle Fullscreen" },

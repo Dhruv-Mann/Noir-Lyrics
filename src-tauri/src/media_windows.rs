@@ -9,7 +9,7 @@ pub fn is_apple_music_app_id(app_id: &str) -> bool {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::is_apple_music_app_id;
-    use crate::models::{unix_timestamp_ms, PlaybackSource, PlaybackState};
+    use crate::models::{unix_timestamp_ms, PlaybackSource, PlaybackState, SharedStr};
     use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
     use std::sync::Mutex;
     use windows::Media::Control::{
@@ -20,11 +20,18 @@ mod imp {
     };
     use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
-    static ARTWORK_CACHE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    struct ArtworkCacheEntry {
+        title: String,
+        artist: String,
+        album: String,
+        data_uri: SharedStr,
+    }
+
+    static ARTWORK_CACHE: Mutex<Vec<ArtworkCacheEntry>> = Mutex::new(Vec::new());
 
     const MAX_ARTWORK_CACHE_ENTRIES: usize = 24;
     const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
-    const MAX_THUMBNAIL_BYTES: u64 = 5 * 1024 * 1024;
+    const MAX_THUMBNAIL_BYTES: u64 = 1024 * 1024;
 
     pub async fn query_media(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
         tokio::task::spawn_blocking(move || query_media_sync(apple_music_only))
@@ -184,14 +191,12 @@ mod imp {
 
         let (duration_ms, position_ms) = read_timeline(session, is_playing);
 
-        let artwork_key = format!(
-            "{}::{}::{}",
-            title,
-            artist,
-            album.as_deref().unwrap_or("")
+        let artwork_base64 = read_cached_or_fresh_thumbnail(
+            &title,
+            &artist,
+            album.as_deref().unwrap_or(""),
+            &props,
         );
-
-        let artwork_base64 = read_cached_or_fresh_thumbnail(&artwork_key, &props);
         let track_id = format!(
             "{}:{}:{}",
             if is_apple_music { "apple-music" } else { "gsmtc" },
@@ -258,13 +263,24 @@ mod imp {
     }
 
     fn read_cached_or_fresh_thumbnail(
-        artwork_key: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
         props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-    ) -> Option<String> {
+    ) -> Option<SharedStr> {
         if let Ok(mut guard) = ARTWORK_CACHE.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| k == artwork_key) {
+            // Fast path: unchanged active track skips allocation and vector shifting.
+            if let Some(last) = guard.last() {
+                if last.title == title && last.artist == artist && last.album == album {
+                    return Some(last.data_uri.clone());
+                }
+            }
+            if let Some(pos) = guard
+                .iter()
+                .position(|e| e.title == title && e.artist == artist && e.album == album)
+            {
                 let entry = guard.remove(pos);
-                let val = entry.1.clone();
+                let val = entry.data_uri.clone();
                 guard.push(entry);
                 return Some(val);
             }
@@ -272,15 +288,23 @@ mod imp {
 
         // Only access WinRT Thumbnail() and open the COM stream on cache miss.
         let thumb = props.Thumbnail().ok()?;
-        let data_uri = read_thumbnail_data_uri(&thumb)?;
+        let data_uri = SharedStr::from(read_thumbnail_data_uri(&thumb)?);
 
         if let Ok(mut guard) = ARTWORK_CACHE.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| k == artwork_key) {
+            if let Some(pos) = guard
+                .iter()
+                .position(|e| e.title == title && e.artist == artist && e.album == album)
+            {
                 guard.remove(pos);
             } else if guard.len() >= MAX_ARTWORK_CACHE_ENTRIES {
                 guard.remove(0);
             }
-            guard.push((artwork_key.to_string(), data_uri.clone()));
+            guard.push(ArtworkCacheEntry {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: album.to_string(),
+                data_uri: data_uri.clone(),
+            });
         }
 
         Some(data_uri)

@@ -1,11 +1,11 @@
 /**
- * NEURAL CONSTELLATION — Mode 2
+ * NEURAL CONSTELLATION — Sole Visualizer Mode
  *
- * A pitch-black (#000000) 3D universe where every lyric word spawns dynamically
+ * Pitch-black (#000000) 3D universe where every lyric word spawns dynamically
  * in 3D space at the exact moment it is sung, forming a growing, glowing
  * neural constellation of lavender-white typography, curved purple-white energy
- * connections, luminous synaptic beads, particle bursts, optical DoF, and
- * restrained cinematic bloom.
+ * filaments, luminous synaptic beads, particle bursts, optical Depth-of-Field,
+ * and restrained bloom — engineered for minimal GPU/CPU footprint.
  */
 
 import {
@@ -47,17 +47,18 @@ export interface NeuralConstellationModeProps {
 }
 
 // ---------------------------------------------------------------------------
-// Constants & Tuning
+// Constants & Compute-Budget Tuning
 // ---------------------------------------------------------------------------
 
-const RETENTION_MS = 16500; // how long past words stay suspended before fully fading
-const FADE_SPAN_MS = 4500; // smooth fade-out tail duration
-const MAX_VISIBLE_WORDS = 22; // keep universe clean & uncluttered
-const MAX_CONNECTIONS = 76; // capacity of batched curved energy filaments
-const CONN_SEGMENTS = 22; // segments per Bezier filament
-const MAX_SYNAPTIC_BEADS = 260; // luminous nodes along connections
-const MAX_BURST_PARTICLES = 680; // spawn burst pool
-const AMBIENT_DUST_COUNT = 340; // deep-space floating particles
+const RETENTION_MS = 16000; // how long past words stay suspended before fading out
+const FADE_SPAN_MS = 4400; // smooth fade-out tail duration
+const MAX_VISIBLE_WORDS = 18; // uncluttered neural horizon
+const MAX_CONNECTIONS = 60; // capacity of batched curved energy filaments
+const CONN_SEGMENTS = 14; // smooth quadratic Bezier segments (low vertex count)
+const MAX_SYNAPTIC_BEADS = 180; // luminous nodes along connections
+const MAX_BURST_PARTICLES = 360; // spawn burst pool
+const AMBIENT_DUST_COUNT = 200; // subtle deep-space floating particles
+const WORD_TEX_MAX_CACHE = 84; // LRU texture cache cap
 
 // ---------------------------------------------------------------------------
 // WebGL Support & Error Boundary
@@ -193,24 +194,24 @@ function buildNeuralGraph(
   const tempDiff = new THREE.Vector3();
   const tempUp = new THREE.Vector3(0, 1, 0);
   const tempSide = new THREE.Vector3();
+  const upPerp = new THREE.Vector3();
 
   for (let i = 0; i < rawWords.length; i++) {
     const rw = rawWords[i];
     const t = i * 0.36;
 
-    // Gentle meandering 3D spine advancing along -Z so camera moves through an evolving network
-    const spineX = Math.sin(t * 0.55 + phaseA) * 3.1 + Math.cos(t * 0.23 + phaseB) * 1.3;
-    const spineY = Math.cos(t * 0.43 + phaseB) * 1.7 + Math.sin(t * 0.19) * 0.7;
+    // Gentle meandering 3D spine advancing along -Z so camera travels through evolving network
+    const spineX = Math.sin(t * 0.55 + phaseA) * 3.0 + Math.cos(t * 0.23 + phaseB) * 1.25;
+    const spineY = Math.cos(t * 0.43 + phaseB) * 1.6 + Math.sin(t * 0.19) * 0.65;
     const spineZ = -i * 1.35;
 
-    // Organic random 3D scatter around spine
     const radialAngle = rng() * Math.PI * 2;
-    const radialDist = 1.15 + rng() * 3.25;
+    const radialDist = 1.1 + rng() * 3.1;
     let px = spineX + Math.cos(radialAngle) * radialDist * 1.25;
-    let py = spineY + Math.sin(radialAngle) * radialDist * 0.75 + (rng() - 0.5) * 1.1;
-    let pz = spineZ + (rng() * 2 - 1) * 2.35;
+    let py = spineY + Math.sin(radialAngle) * radialDist * 0.75 + (rng() - 0.5) * 1.05;
+    let pz = spineZ + (rng() * 2 - 1) * 2.2;
 
-    // Prevent collisions / unreadably stacked words among recent neighbors
+    // Prevent unreadable overlapping words among recent neighbors
     const lookbackStart = Math.max(0, i - 10);
     for (let attempt = 0; attempt < 12; attempt++) {
       let tooClose = false;
@@ -227,15 +228,13 @@ function buildNeuralGraph(
         }
       }
       if (!tooClose) break;
-      const nudgeAngle = radialAngle + attempt * 2.39996; // golden angle spiral
+      const nudgeAngle = radialAngle + attempt * 2.39996;
       px += Math.cos(nudgeAngle) * 1.15;
       py += Math.sin(nudgeAngle) * 0.85;
       pz += (attempt % 2 === 0 ? -1 : 1) * 0.55;
     }
 
     const basePos = new THREE.Vector3(px, py, pz);
-
-    // Build synaptic connections to selected existing words
     const connections: NeuralConnectionDef[] = [];
     const connectedSet = new Set<number>();
 
@@ -247,14 +246,13 @@ function buildNeuralGraph(
       const len = Math.max(0.5, tempDiff.length());
       tempDiff.normalize();
 
-      // Perpendicular arc vector for organic curved filament
       tempSide.crossVectors(tempDiff, tempUp);
       if (tempSide.lengthSq() < 0.01) {
         tempSide.set(1, 0, 0);
       } else {
         tempSide.normalize();
       }
-      const upPerp = new THREE.Vector3().crossVectors(tempSide, tempDiff).normalize();
+      upPerp.crossVectors(tempSide, tempDiff).normalize();
       const bowAngle = rng() * Math.PI * 2;
       const bowAmp = len * (0.14 + rng() * 0.18);
       const controlOffset = new THREE.Vector3()
@@ -271,30 +269,25 @@ function buildNeuralGraph(
       });
     };
 
-    // Primary link to previous word (unless separated by huge instrumental pause)
     if (i > 0 && rw.timeMs - rawWords[i - 1].endMs < 13500) {
       addConnection(i - 1, true);
     }
 
-    // 1 to 2 organic cross-connections to earlier suspended words
     const desiredExtra = rw.weight > 0.68 ? 2 : rng() > 0.35 ? 2 : 1;
     const candidates: { idx: number; dist: number }[] = [];
-    for (let j = Math.max(0, i - 11); j < i - 1; j++) {
+    for (let j = Math.max(0, i - 10); j < i - 1; j++) {
       if (rw.timeMs - rawWords[j].endMs > RETENTION_MS * 0.78) continue;
       const d = basePos.distanceTo(nodes[j].basePos);
       if (d < 12.5) {
         candidates.push({ idx: j, dist: d });
       }
     }
-    // Mix distance preference with randomness so network topology feels unpredictable
     candidates.sort((a, b) => a.dist - b.dist);
     for (let k = 0; k < desiredExtra && candidates.length > 0; k++) {
       const pickPool = Math.min(candidates.length, 4);
       const chosenSlot = Math.floor(rng() * pickPool);
       const chosen = candidates.splice(chosenSlot, 1)[0];
-      if (chosen) {
-        addConnection(chosen.idx, false);
-      }
+      if (chosen) addConnection(chosen.idx, false);
     }
 
     nodes.push({
@@ -371,10 +364,7 @@ function computeNodeRetentionAlpha(
   const ageSinceStart = positionMs - node.timeMs;
   if (ageSinceStart < 0) return 0;
 
-  // Birth fade in
-  const birthFade = Math.min(1, ageSinceStart / 170);
-
-  // Age fade out after word finishes
+  const birthFade = Math.min(1, ageSinceStart / 160);
   const ageSinceEnd = Math.max(0, positionMs - node.endMs);
   const fadeStart = RETENTION_MS - FADE_SPAN_MS;
   let timeFade = 1;
@@ -382,7 +372,6 @@ function computeNodeRetentionAlpha(
     timeFade = Math.max(0, 1 - (ageSinceEnd - fadeStart) / FADE_SPAN_MS);
   }
 
-  // Smooth rank fade near edge of MAX_VISIBLE_WORDS so nodes never pop off abruptly
   let rankFade = 1;
   if (rankFromLatest >= MAX_VISIBLE_WORDS - 4) {
     rankFade = Math.max(0, (MAX_VISIBLE_WORDS - rankFromLatest) / 4);
@@ -392,63 +381,70 @@ function computeNodeRetentionAlpha(
 }
 
 // ---------------------------------------------------------------------------
-// High-DPI Word Texture Cache (Fringe-Free Alpha Coverage Mask)
+// Ref-Counted, StrictMode-Safe Word Texture Cache (Pre-Baked Soft Aura)
 // ---------------------------------------------------------------------------
 
 interface WordTexEntry {
   texture: THREE.CanvasTexture;
+  width: number;
+  height: number;
   aspect: number;
   worldHeight: number;
   lastUsed: number;
+  refs: number;
 }
 
-const WORD_TEX_MAX_CACHE = 96;
+class WordTextureCache {
+  private cache = new Map<string, WordTexEntry>();
+  private stamp = 0;
+  private measureCtx: CanvasRenderingContext2D | null = null;
 
-function createWordTextureCache(maxAnisotropy: number) {
-  const cache = new Map<string, WordTexEntry>();
-  let stamp = 0;
+  private getMeasureCtx(): CanvasRenderingContext2D | null {
+    if (!this.measureCtx && typeof document !== "undefined") {
+      this.measureCtx = document.createElement("canvas").getContext("2d");
+    }
+    return this.measureCtx;
+  }
 
-  const get = (text: string): WordTexEntry => {
-    const existing = cache.get(text);
+  acquire(text: string): WordTexEntry {
+    const existing = this.cache.get(text);
     if (existing) {
-      existing.lastUsed = ++stamp;
+      existing.lastUsed = ++this.stamp;
+      existing.refs += 1;
       return existing;
     }
 
-    // Evict oldest if full
-    if (cache.size >= WORD_TEX_MAX_CACHE) {
+    if (this.cache.size >= WORD_TEX_MAX_CACHE) {
       let oldestKey: string | null = null;
       let oldestStamp = Infinity;
-      for (const [k, v] of cache.entries()) {
-        if (v.lastUsed < oldestStamp) {
+      for (const [k, v] of this.cache.entries()) {
+        if (v.refs <= 0 && v.lastUsed < oldestStamp) {
           oldestStamp = v.lastUsed;
           oldestKey = k;
         }
       }
       if (oldestKey) {
-        const evicted = cache.get(oldestKey);
-        evicted?.texture.dispose();
-        cache.delete(oldestKey);
+        this.cache.get(oldestKey)?.texture.dispose();
+        this.cache.delete(oldestKey);
       }
     }
 
-    const fontPx = 112;
+    const fontPx = 96;
     const fontFamily =
       '"Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
     const fontSpec = `500 ${fontPx}px ${fontFamily}`;
 
-    const measureCanvas = document.createElement("canvas");
-    const mCtx = measureCanvas.getContext("2d");
-    let textW = text.length * fontPx * 0.6;
+    const mCtx = this.getMeasureCtx();
+    let textW = text.length * fontPx * 0.58;
     if (mCtx) {
       mCtx.font = fontSpec;
       textW = mCtx.measureText(text).width;
     }
 
-    const padX = 76;
-    const padY = 64;
-    const width = Math.min(2048, Math.max(256, Math.ceil(textW + padX * 2)));
-    const height = Math.ceil(fontPx * 1.35 + padY * 2);
+    const padX = 56;
+    const padY = 48;
+    const width = Math.min(1536, Math.max(192, Math.ceil(textW + padX * 2)));
+    const height = Math.ceil(fontPx * 1.32 + padY * 2);
 
     const canvas = document.createElement("canvas");
     canvas.width = width;
@@ -456,47 +452,60 @@ function createWordTextureCache(maxAnisotropy: number) {
     const ctx = canvas.getContext("2d");
     if (ctx) {
       ctx.clearRect(0, 0, width, height);
-      ctx.font = fontSpec;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
-      // Shrink oversized compound words cleanly to never clip padding
-      const maxDrawW = width - padX * 1.4;
-      if (textW > maxDrawW && maxDrawW > 0) {
-        const scaledPx = Math.max(40, Math.floor((fontPx * maxDrawW) / textW));
-        ctx.font = `500 ${scaledPx}px ${fontFamily}`;
-      }
+      const maxDrawW = width - padX * 1.35;
+      const drawPx =
+        textW > maxDrawW && maxDrawW > 0
+          ? Math.max(36, Math.floor((fontPx * maxDrawW) / textW))
+          : fontPx;
+      ctx.font = `500 ${drawPx}px ${fontFamily}`;
 
-      // Draw crisp white mask; RGB is colored in linear space inside GLSL fragment shader
+      // Bake soft outer halo once into texture alpha so fragment shader needs only 1 tap when sharp!
+      ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+      ctx.shadowColor = "rgba(255, 255, 255, 0.85)";
+      ctx.shadowBlur = 18;
+      ctx.fillText(text, width / 2, height / 2);
+
+      // Crisp inner letter core
+      ctx.shadowBlur = 0;
       ctx.fillStyle = "#ffffff";
       ctx.fillText(text, width / 2, height / 2);
     }
 
     const texture = new THREE.CanvasTexture(canvas);
-    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.minFilter = THREE.LinearFilter;
     texture.magFilter = THREE.LinearFilter;
-    texture.generateMipmaps = true;
-    texture.anisotropy = Math.min(4, maxAnisotropy);
+    texture.generateMipmaps = false;
     texture.needsUpdate = true;
 
     const entry: WordTexEntry = {
       texture,
+      width,
+      height,
       aspect: width / height,
-      worldHeight: 0.92,
-      lastUsed: ++stamp,
+      worldHeight: 0.96,
+      lastUsed: ++this.stamp,
+      refs: 1,
     };
-    cache.set(text, entry);
+    this.cache.set(text, entry);
     return entry;
-  };
+  }
 
-  const disposeAll = () => {
-    for (const entry of cache.values()) {
+  release(text: string) {
+    const entry = this.cache.get(text);
+    if (entry && entry.refs > 0) {
+      entry.refs -= 1;
+    }
+  }
+
+  disposeAll() {
+    for (const entry of this.cache.values()) {
       entry.texture.dispose();
     }
-    cache.clear();
-  };
-
-  return { get, disposeAll };
+    this.cache.clear();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -526,64 +535,52 @@ const WORD_FRAGMENT_SHADER = /* glsl */ `
   varying vec2 vUv;
   varying float vViewDist;
 
-  float sampleBokehMask(vec2 uv, float radiusPx) {
-    if (radiusPx < 0.35) {
-      return texture2D(uMap, uv).a;
-    }
-    vec2 r = uTexelSize * radiusPx;
-    float sum = texture2D(uMap, uv).a * 0.20;
-    sum += texture2D(uMap, uv + vec2( r.x,  0.0)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2(-r.x,  0.0)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2( 0.0,  r.y)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2( 0.0, -r.y)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2( r.x * 0.72,  r.y * 0.72)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2(-r.x * 0.72,  r.y * 0.72)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2( r.x * 0.72, -r.y * 0.72)).a * 0.10;
-    sum += texture2D(uMap, uv + vec2(-r.x * 0.72, -r.y * 0.72)).a * 0.10;
-    return sum;
-  }
-
   void main() {
-    // Optical Depth-of-Field Circle-of-Confusion relative to active camera focus distance
     float depthDelta = abs(vViewDist - uFocusDist);
-    float coc = clamp((depthDelta - 3.0) * 0.16, 0.0, 1.0);
-    // Active word stays razor sharp once settled
+    float coc = clamp((depthDelta - 3.2) * 0.14, 0.0, 1.0);
     coc = mix(coc, 0.0, uActiveMix * 0.94);
-    float totalBlur = max(coc * 12.0, uBirthBlur * 8.0);
+    float totalBlur = max(coc * 8.5, uBirthBlur * 5.5);
 
-    float coreMask = sampleBokehMask(vUv, totalBlur);
-    // Soft outer lavender halo around each glyph
-    float haloMask = sampleBokehMask(vUv, max(4.5, totalBlur + 6.5));
+    // 1 texture read when sharp; 5-tap rotated bokeh only when out-of-focus or spawning
+    float mask = texture2D(uMap, vUv).a;
+    if (totalBlur >= 0.45) {
+      vec2 r = uTexelSize * totalBlur;
+      mask = mask * 0.36
+        + texture2D(uMap, vUv + vec2( r.x,  r.y)).a * 0.16
+        + texture2D(uMap, vUv + vec2(-r.x,  r.y)).a * 0.16
+        + texture2D(uMap, vUv + vec2( r.x, -r.y)).a * 0.16
+        + texture2D(uMap, vUv + vec2(-r.x, -r.y)).a * 0.16;
+    }
 
-    if (coreMask < 0.004 && haloMask < 0.008) discard;
+    if (mask < 0.006 || uOpacity <= 0.002) discard;
 
-    // Color palette: soft lavender-white for suspended words, HDR pure white + purple aura for currently sung word
-    vec3 suspendedCore = vec3(0.84, 0.78, 1.0);
+    // Separate crisp glyph core from pre-baked soft outer aura
+    float core = smoothstep(0.42, 0.88, mask);
+    float halo = clamp(mask - core * 0.72, 0.0, 1.0);
+
+    vec3 suspendedCore = vec3(0.88, 0.82, 1.0);
     vec3 activeCore = vec3(1.55, 1.48, 1.85);
     vec3 coreColor = mix(suspendedCore, activeCore, uActiveMix);
 
-    vec3 haloColor = mix(vec3(0.48, 0.24, 0.92), vec3(0.76, 0.52, 1.35), uActiveMix);
+    vec3 haloColor = mix(vec3(0.54, 0.28, 0.98), vec3(0.82, 0.56, 1.38), uActiveMix);
+    float depthDim = 1.0 - coc * 0.25;
 
-    float haloStrength = mix(0.24, 0.52, uActiveMix);
-    float depthDim = 1.0 - coc * 0.26;
+    float outAlpha = clamp(core + halo * 0.85, 0.0, 1.0) * uOpacity * depthDim;
+    vec3 outRgb = (coreColor * core + haloColor * halo * 1.15) * uOpacity * depthDim;
 
-    vec3 finalRgb = coreColor * coreMask + haloColor * haloMask * haloStrength;
-    float finalAlpha = clamp(coreMask + haloMask * haloStrength * 0.7, 0.0, 1.0) * uOpacity * depthDim;
-
-    gl_FragColor = vec4(finalRgb, finalAlpha);
+    gl_FragColor = vec4(outRgb, outAlpha);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
 `;
 
 // ---------------------------------------------------------------------------
-// Word Node Mesh Component (Each Spawned Lyric Word in 3D)
+// Word Node Mesh Component (Mutates Live ShaderMaterial Uniforms via Ref)
 // ---------------------------------------------------------------------------
 
 const NeuralWordMesh = memo(function NeuralWordMesh({
   node,
-  texEntry,
-  sharedPlaneGeom,
+  texCache,
   posMsRef,
   activeIdxRef,
   focusDistRef,
@@ -591,8 +588,7 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
   motionScale,
 }: {
   node: NeuralWordNodeDef;
-  texEntry: WordTexEntry;
-  sharedPlaneGeom: THREE.PlaneGeometry;
+  texCache: WordTextureCache;
   posMsRef: React.MutableRefObject<number>;
   activeIdxRef: React.MutableRefObject<number>;
   focusDistRef: React.MutableRefObject<number>;
@@ -600,40 +596,63 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
   motionScale: number;
 }) {
   const groupRef = useRef<THREE.Group>(null);
+  const matRef = useRef<THREE.ShaderMaterial>(null);
+  const entryRef = useRef<WordTexEntry | null>(null);
   const activeMixRef = useRef(0);
   const tempPos = useMemo(() => new THREE.Vector3(), []);
 
-  const uniforms = useMemo(
+  // Stable initial uniforms template (ShaderMaterial clones this; we mutate matRef.current.uniforms!)
+  const initialUniforms = useMemo(
     () => ({
-      uMap: { value: texEntry.texture },
-      uTexelSize: {
-        value: new THREE.Vector2(
-          1 / (texEntry.texture.image?.width || 512),
-          1 / (texEntry.texture.image?.height || 256)
-        ),
-      },
+      uMap: { value: null as THREE.Texture | null },
+      uTexelSize: { value: new THREE.Vector2(1 / 512, 1 / 256) },
       uOpacity: { value: 0 },
       uActiveMix: { value: 0 },
       uBirthBlur: { value: 1 },
       uFocusDist: { value: 10 },
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [texEntry.texture]
+    []
   );
+
+  // StrictMode-safe acquire/bind/release lifecycle
+  useEffect(() => {
+    const entry = texCache.acquire(node.text);
+    entryRef.current = entry;
+
+    if (matRef.current) {
+      matRef.current.uniforms.uMap.value = entry.texture;
+      matRef.current.uniforms.uTexelSize.value.set(
+        1 / entry.width,
+        1 / entry.height
+      );
+      matRef.current.uniformsNeedUpdate = true;
+    }
+
+    return () => {
+      entryRef.current = null;
+      texCache.release(node.text);
+    };
+  }, [node.text, texCache]);
 
   useFrame((state, dt) => {
     const group = groupRef.current;
-    if (!group) return;
+    const mat = matRef.current;
+    const entry = entryRef.current;
+    if (!group || !mat || !entry) return;
+
+    // Ensure texture stays bound after any remount
+    if (mat.uniforms.uMap.value !== entry.texture) {
+      mat.uniforms.uMap.value = entry.texture;
+      mat.uniforms.uTexelSize.value.set(1 / entry.width, 1 / entry.height);
+    }
 
     const nowMs = posMsRef.current;
     const elapsedS = state.clock.elapsedTime;
     const safeDt = Math.min(dt, 0.05);
 
-    // Position with subtle weightless 3D drift
     computeDriftedPos(node, elapsedS, motionScale, tempPos);
     group.position.copy(tempPos);
 
-    // Face camera gently while keeping organic 3D attitude & perspective
     group.quaternion.copy(state.camera.quaternion);
     if (motionScale > 0.001) {
       group.rotateX(node.tilt.x + Math.sin(elapsedS * 0.5 + node.driftPhase) * 0.03 * motionScale);
@@ -653,7 +672,6 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
 
     const ageMs = Math.max(0, nowMs - node.timeMs);
     const birthT = Math.min(1, ageMs / 340);
-    // Back-ease overshoot on word birth
     const c1 = 1.45;
     const c3 = c1 + 1;
     const birthEase =
@@ -665,30 +683,34 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
     const latestIdx = Math.max(node.index, activeIdxRef.current);
     const rank = Math.max(0, latestIdx - node.index);
     const retentionAlpha = computeNodeRetentionAlpha(node, nowMs, rank);
-    const baseOpacity = THREE.MathUtils.lerp(0.64, 1.0, activeMixRef.current);
+    const baseOpacity = THREE.MathUtils.lerp(0.68, 1.0, activeMixRef.current);
 
     const weightBoost = 0.88 + node.weight * 0.28;
-    const activeBoost = THREE.MathUtils.lerp(0.92, 1.24, activeMixRef.current);
-    const h = texEntry.worldHeight * fontScale * weightBoost * activeBoost * birthScale;
-    const w = h * texEntry.aspect;
+    const activeBoost = THREE.MathUtils.lerp(0.94, 1.26, activeMixRef.current);
+    const h = entry.worldHeight * fontScale * weightBoost * activeBoost * birthScale;
+    const w = h * entry.aspect;
     group.scale.set(w, h, 1);
 
-    uniforms.uOpacity.value = retentionAlpha * baseOpacity;
-    uniforms.uActiveMix.value = activeMixRef.current;
-    uniforms.uBirthBlur.value = motionScale > 0.001 ? Math.pow(1 - birthT, 2) : 0;
-    uniforms.uFocusDist.value = focusDistRef.current;
+    const u = mat.uniforms;
+    u.uOpacity.value = retentionAlpha * baseOpacity;
+    u.uActiveMix.value = activeMixRef.current;
+    u.uBirthBlur.value = motionScale > 0.001 ? Math.pow(1 - birthT, 2) : 0;
+    u.uFocusDist.value = focusDistRef.current;
   });
 
   return (
     <group ref={groupRef}>
-      <mesh geometry={sharedPlaneGeom} dispose={null} renderOrder={4}>
+      <mesh renderOrder={4}>
+        <planeGeometry args={[1, 1]} />
         <shaderMaterial
-          uniforms={uniforms}
+          ref={matRef}
+          uniforms={initialUniforms}
           vertexShader={WORD_VERTEX_SHADER}
           fragmentShader={WORD_FRAGMENT_SHADER}
           transparent
+          premultipliedAlpha
           depthWrite={false}
-          blending={THREE.NormalBlending}
+          side={THREE.DoubleSide}
         />
       </mesh>
     </group>
@@ -696,7 +718,7 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
 });
 
 // ---------------------------------------------------------------------------
-// Curved Glowing Purple-White Neural Connections + Traveling Action Potentials
+// Curved Glowing Purple-White Neural Connections + Luminous Synaptic Nodes
 // ---------------------------------------------------------------------------
 
 const CONN_VERTEX_SHADER = /* glsl */ `
@@ -736,22 +758,15 @@ const CONN_FRAGMENT_SHADER = /* glsl */ `
   varying float vViewDist;
 
   void main() {
-    // Filament cross-section Gaussian glow (anti-aliased razor-thin core + soft purple aura)
     float distFromCenter = abs(vUv.y - 0.5) * 2.0;
     float core = exp(-distFromCenter * distFromCenter * 6.5);
     float halo = exp(-distFromCenter * distFromCenter * 1.9);
 
-    // Draw-growth frontier as filament shoots from existing word to new word
     float growMask = 1.0 - smoothstep(max(0.0, vProgress - 0.06), vProgress + 0.01, vUv.x);
     float headFlare = exp(-pow((vUv.x - vProgress) * 14.0, 2.0)) * step(vProgress, 0.995);
-
-    // Subtle traveling synaptic impulse along the axon
     float pulseWave = pow(max(0.0, sin((vUv.x * 2.4 - uTime * 1.25 + vPulsePhase) * 3.14159)), 6.0);
-
-    // Soft end tapering near anchor nodes
     float endTaper = smoothstep(0.0, 0.08, vUv.x) * smoothstep(1.0, 0.92, vUv.x);
 
-    // Depth softening when outside camera focal band
     float depthDelta = abs(vViewDist - uFocusDist);
     float coc = clamp((depthDelta - 3.5) * 0.08, 0.0, 0.55);
 
@@ -762,8 +777,8 @@ const CONN_FRAGMENT_SHADER = /* glsl */ `
     vec3 col = mix(outerPurple * halo, innerLavender, core * 0.85);
     col += hotWhite * (pulseWave * 0.55 + headFlare * 1.25) * core;
 
-    float baseVisibility = mix(0.48, 0.82, vIsPrimary);
-    float alpha = (core * 0.78 + halo * 0.28 + headFlare * 0.65)
+    float baseVisibility = mix(0.46, 0.8, vIsPrimary);
+    float alpha = (core * 0.76 + halo * 0.26 + headFlare * 0.65)
       * growMask
       * endTaper
       * vAlpha
@@ -778,7 +793,6 @@ const CONN_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-// Luminous nodes along connections & word anchors
 const NODE_POINTS_VERTEX_SHADER = /* glsl */ `
   attribute float aSize;
   attribute float aAlpha;
@@ -793,7 +807,7 @@ const NODE_POINTS_VERTEX_SHADER = /* glsl */ `
     vHot = aHot;
     vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
     vViewDist = -mvPos.z;
-    gl_PointSize = clamp(aSize * (280.0 / max(1.5, vViewDist)), 1.5, 42.0);
+    gl_PointSize = clamp(aSize * (250.0 / max(1.5, vViewDist)), 1.5, 34.0);
     gl_Position = projectionMatrix * mvPos;
   }
 `;
@@ -843,8 +857,10 @@ function NeuralNetworkFilamentsAndBeads({
   focusDistRef: React.MutableRefObject<number>;
   motionScale: number;
 }) {
-  // 1. Batched curved ribbon geometry for thin glowing energy connections
-  const { ribbonGeo, ribbonAttrs, ribbonUniforms } = useMemo(() => {
+  const ribbonMatRef = useRef<THREE.ShaderMaterial>(null);
+  const beadMatRef = useRef<THREE.ShaderMaterial>(null);
+
+  const { ribbonGeo, ribbonAttrs, ribbonInitialUniforms } = useMemo(() => {
     const vertsPerConn = (CONN_SEGMENTS + 1) * 2;
     const totalVerts = MAX_CONNECTIONS * vertsPerConn;
     const indicesPerConn = CONN_SEGMENTS * 6;
@@ -906,26 +922,17 @@ function NeuralNetworkFilamentsAndBeads({
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
     geo.setDrawRange(0, 0);
 
-    const uniforms = {
-      uTime: { value: 0 },
-      uFocusDist: { value: 10 },
-    };
-
     return {
       ribbonGeo: geo,
-      ribbonAttrs: {
-        posAttr,
-        progAttr,
-        alphaAttr,
-        pulseAttr,
-        primaryAttr,
+      ribbonAttrs: { posAttr, progAttr, alphaAttr, pulseAttr, primaryAttr },
+      ribbonInitialUniforms: {
+        uTime: { value: 0 },
+        uFocusDist: { value: 10 },
       },
-      ribbonUniforms: uniforms,
     };
   }, []);
 
-  // 2. Pooled luminous points for word anchor nodes + small luminous beads along connections
-  const { beadGeo, beadAttrs, beadUniforms } = useMemo(() => {
+  const { beadGeo, beadAttrs, beadInitialUniforms } = useMemo(() => {
     const positions = new Float32Array(MAX_SYNAPTIC_BEADS * 3);
     const sizes = new Float32Array(MAX_SYNAPTIC_BEADS);
     const alphas = new Float32Array(MAX_SYNAPTIC_BEADS);
@@ -947,14 +954,10 @@ function NeuralNetworkFilamentsAndBeads({
     geo.setAttribute("aHot", hotAttr);
     geo.setDrawRange(0, 0);
 
-    const uniforms = {
-      uFocusDist: { value: 10 },
-    };
-
     return {
       beadGeo: geo,
       beadAttrs: { posAttr, sizeAttr, alphaAttr, hotAttr },
-      beadUniforms: uniforms,
+      beadInitialUniforms: { uFocusDist: { value: 10 } },
     };
   }, []);
 
@@ -965,7 +968,6 @@ function NeuralNetworkFilamentsAndBeads({
     };
   }, [ribbonGeo, beadGeo]);
 
-  // Pre-allocated scratch math vectors so useFrame allocates ZERO objects
   const posA = useMemo(() => new THREE.Vector3(), []);
   const posB = useMemo(() => new THREE.Vector3(), []);
   const ctrl = useMemo(() => new THREE.Vector3(), []);
@@ -983,13 +985,16 @@ function NeuralNetworkFilamentsAndBeads({
         ? visibleSlice[visibleSlice.length - 1].index
         : -1;
     const activeIdx = activeIdxRef.current;
-
     const minVisibleIdx =
       visibleSlice.length > 0 ? visibleSlice[0].index : Number.MAX_SAFE_INTEGER;
 
-    ribbonUniforms.uTime.value = motionScale > 0.001 ? elapsedS : 0;
-    ribbonUniforms.uFocusDist.value = focusDistRef.current;
-    beadUniforms.uFocusDist.value = focusDistRef.current;
+    if (ribbonMatRef.current) {
+      ribbonMatRef.current.uniforms.uTime.value = motionScale > 0.001 ? elapsedS : 0;
+      ribbonMatRef.current.uniforms.uFocusDist.value = focusDistRef.current;
+    }
+    if (beadMatRef.current) {
+      beadMatRef.current.uniforms.uFocusDist.value = focusDistRef.current;
+    }
 
     const posArr = ribbonAttrs.posAttr.array as Float32Array;
     const progArr = ribbonAttrs.progAttr.array as Float32Array;
@@ -1005,7 +1010,6 @@ function NeuralNetworkFilamentsAndBeads({
     let connCount = 0;
     let beadCount = 0;
 
-    // First place small luminous neuron core anchors tucked subtly behind each visible word
     for (let vi = 0; vi < visibleSlice.length; vi++) {
       const node = visibleSlice[vi];
       const rank = Math.max(0, latestIdx - node.index);
@@ -1014,21 +1018,19 @@ function NeuralNetworkFilamentsAndBeads({
 
       if (beadCount < MAX_SYNAPTIC_BEADS) {
         computeDriftedPos(node, elapsedS, motionScale, pt);
-        // Offset anchor node delicately behind word plane so text stays legible
         viewDir.subVectors(pt, state.camera.position).normalize();
         const bi = beadCount * 3;
-        beadPosArr[bi] = pt.x + viewDir.x * 0.14;
-        beadPosArr[bi + 1] = pt.y - 0.02 + viewDir.y * 0.14;
-        beadPosArr[bi + 2] = pt.z + viewDir.z * 0.14;
+        beadPosArr[bi] = pt.x + viewDir.x * 0.16;
+        beadPosArr[bi + 1] = pt.y - 0.02 + viewDir.y * 0.16;
+        beadPosArr[bi + 2] = pt.z + viewDir.z * 0.16;
 
         const isActive = node.index === activeIdx;
-        beadSizeArr[beadCount] = isActive ? 0.56 : 0.28;
-        beadAlphaArr[beadCount] = retAlpha * (isActive ? 0.65 : 0.38);
+        beadSizeArr[beadCount] = isActive ? 0.52 : 0.25;
+        beadAlphaArr[beadCount] = retAlpha * (isActive ? 0.62 : 0.36);
         beadHotArr[beadCount] = isActive ? 1.0 : 0.4;
         beadCount++;
       }
 
-      // Build each connection originating from an already-visible word to this word
       for (let ci = 0; ci < node.connections.length; ci++) {
         if (connCount >= MAX_CONNECTIONS) break;
         const conn = node.connections[ci];
@@ -1044,34 +1046,30 @@ function NeuralNetworkFilamentsAndBeads({
         computeDriftedPos(fromNode, elapsedS, motionScale, posA);
         computeDriftedPos(node, elapsedS, motionScale, posB);
 
-        // Quadratic Bezier control point with subtle breathing sway
         ctrl.addVectors(posA, posB).multiplyScalar(0.5).add(conn.controlOffset);
         if (motionScale > 0.001) {
           ctrl.y += Math.sin(elapsedS * 0.8 + conn.pulsePhase) * 0.08 * motionScale;
         }
 
-        // Filament shoots smoothly from parent word to newly spawned word on birth
         const ageMs = Math.max(0, nowMs - node.timeMs);
         const rawDraw = Math.min(1, ageMs / 380);
         const drawProgress = 1 - Math.pow(1 - rawDraw, 3);
         const firingBoost = Math.max(0, 1 - ageMs / 1000);
 
-        const halfWidth = (conn.isPrimary ? 0.022 : 0.016) * (1 + firingBoost * 0.45);
+        const halfWidth = (conn.isPrimary ? 0.022 : 0.015) * (1 + firingBoost * 0.42);
         const vertsPerConn = (CONN_SEGMENTS + 1) * 2;
         const baseV = connCount * vertsPerConn;
 
         for (let s = 0; s <= CONN_SEGMENTS; s++) {
           const t = s / CONN_SEGMENTS;
           const invT = 1 - t;
-          // Evaluate quadratic Bezier P(t)
           pt.set(
             invT * invT * posA.x + 2 * invT * t * ctrl.x + t * t * posB.x,
             invT * invT * posA.y + 2 * invT * t * ctrl.y + t * t * posB.y,
             invT * invT * posA.z + 2 * invT * t * ctrl.z + t * t * posB.z
           );
 
-          // Evaluate tangent dP/dt
-          const tNext = Math.min(1, t + 0.02);
+          const tNext = Math.min(1, t + 0.03);
           const invNext = 1 - tNext;
           if (s < CONN_SEGMENTS) {
             ptNext.set(
@@ -1112,8 +1110,7 @@ function NeuralNetworkFilamentsAndBeads({
           primArr[vIdx1] = conn.isPrimary ? 1.0 : 0.0;
         }
 
-        // Add 2–3 small luminous synaptic nodes along this connection
-        const nodeTStops = conn.isPrimary ? [0.24, 0.52, 0.80] : [0.35, 0.72];
+        const nodeTStops = conn.isPrimary ? [0.24, 0.54, 0.82] : [0.36, 0.72];
         for (let nb = 0; nb < nodeTStops.length; nb++) {
           if (beadCount >= MAX_SYNAPTIC_BEADS) break;
           const driftSlide =
@@ -1139,7 +1136,6 @@ function NeuralNetworkFilamentsAndBeads({
           beadCount++;
         }
 
-        // Fast synaptic firing bead racing toward newly spawned word
         if (firingBoost > 0.02 && beadCount < MAX_SYNAPTIC_BEADS) {
           const tf = Math.min(drawProgress, 0.08 + (1 - firingBoost) * 0.92);
           const invF = 1 - tf;
@@ -1148,7 +1144,7 @@ function NeuralNetworkFilamentsAndBeads({
           beadPosArr[bi + 1] = invF * invF * posA.y + 2 * invF * tf * ctrl.y + tf * tf * posB.y;
           beadPosArr[bi + 2] = invF * invF * posA.z + 2 * invF * tf * ctrl.z + tf * tf * posB.z;
 
-          beadSizeArr[beadCount] = 0.30 * (0.5 + firingBoost * 0.5);
+          beadSizeArr[beadCount] = 0.28 * (0.5 + firingBoost * 0.5);
           beadAlphaArr[beadCount] = connAlpha * firingBoost;
           beadHotArr[beadCount] = 1.0;
           beadCount++;
@@ -1159,24 +1155,29 @@ function NeuralNetworkFilamentsAndBeads({
     }
 
     ribbonGeo.setDrawRange(0, connCount * CONN_SEGMENTS * 6);
-    ribbonAttrs.posAttr.needsUpdate = true;
-    ribbonAttrs.progAttr.needsUpdate = true;
-    ribbonAttrs.alphaAttr.needsUpdate = true;
-    ribbonAttrs.pulseAttr.needsUpdate = true;
-    ribbonAttrs.primaryAttr.needsUpdate = true;
+    if (connCount > 0) {
+      ribbonAttrs.posAttr.needsUpdate = true;
+      ribbonAttrs.progAttr.needsUpdate = true;
+      ribbonAttrs.alphaAttr.needsUpdate = true;
+      ribbonAttrs.pulseAttr.needsUpdate = true;
+      ribbonAttrs.primaryAttr.needsUpdate = true;
+    }
 
     beadGeo.setDrawRange(0, beadCount);
-    beadAttrs.posAttr.needsUpdate = true;
-    beadAttrs.sizeAttr.needsUpdate = true;
-    beadAttrs.alphaAttr.needsUpdate = true;
-    beadAttrs.hotAttr.needsUpdate = true;
+    if (beadCount > 0) {
+      beadAttrs.posAttr.needsUpdate = true;
+      beadAttrs.sizeAttr.needsUpdate = true;
+      beadAttrs.alphaAttr.needsUpdate = true;
+      beadAttrs.hotAttr.needsUpdate = true;
+    }
   });
 
   return (
     <group>
       <mesh geometry={ribbonGeo} frustumCulled={false} renderOrder={1}>
         <shaderMaterial
-          uniforms={ribbonUniforms}
+          ref={ribbonMatRef}
+          uniforms={ribbonInitialUniforms}
           vertexShader={CONN_VERTEX_SHADER}
           fragmentShader={CONN_FRAGMENT_SHADER}
           transparent
@@ -1187,7 +1188,8 @@ function NeuralNetworkFilamentsAndBeads({
       </mesh>
       <points geometry={beadGeo} frustumCulled={false} renderOrder={2}>
         <shaderMaterial
-          uniforms={beadUniforms}
+          ref={beadMatRef}
+          uniforms={beadInitialUniforms}
           vertexShader={NODE_POINTS_VERTEX_SHADER}
           fragmentShader={NODE_POINTS_FRAGMENT_SHADER}
           transparent
@@ -1200,7 +1202,7 @@ function NeuralNetworkFilamentsAndBeads({
 }
 
 // ---------------------------------------------------------------------------
-// Glowing Word-Spawn Particle Burst Pool
+// Glowing Word-Spawn Particle Burst Pool (Zero Buffer Uploads When Idle)
 // ---------------------------------------------------------------------------
 
 interface BurstSlot {
@@ -1226,17 +1228,19 @@ function WordSpawnBurstPool({
   motionScale: number;
   focusDistRef: React.MutableRefObject<number>;
 }) {
+  const matRef = useRef<THREE.ShaderMaterial>(null);
   const prevLatestRef = useRef<number>(-1);
   const cursorRef = useRef<number>(0);
+  const prevDrawCountRef = useRef<number>(0);
 
-  const { slots, geo, attrs, uniforms } = useMemo(() => {
+  const { slots, geo, attrs, initialUniforms } = useMemo(() => {
     const slotList: BurstSlot[] = Array.from({ length: MAX_BURST_PARTICLES }, () => ({
       active: false,
       age: 0,
       life: 1,
       pos: new THREE.Vector3(),
       vel: new THREE.Vector3(),
-      size: 0.15,
+      size: 0.14,
       hot: 0.8,
     }));
 
@@ -1265,27 +1269,24 @@ function WordSpawnBurstPool({
       slots: slotList,
       geo: g,
       attrs: { posAttr, sizeAttr, alphaAttr, hotAttr },
-      uniforms: { uFocusDist: { value: 10 } },
+      initialUniforms: { uFocusDist: { value: 10 } },
     };
   }, []);
 
   useEffect(() => () => geo.dispose(), [geo]);
 
-  // Reset on new track nodes
   useEffect(() => {
     prevLatestRef.current = -1;
     for (let i = 0; i < slots.length; i++) slots[i].active = false;
   }, [nodes, slots]);
 
-  // Emit glowing particle bursts as new words spawn sequentially
   useEffect(() => {
     const prev = prevLatestRef.current;
     prevLatestRef.current = latestIdx;
     if (latestIdx < 0 || particleIntensity <= 0.02) return;
-    // Ignore large manual seeks or initial track jump
     if (prev < 0 || latestIdx <= prev || latestIdx - prev > 4) return;
 
-    const perWord = Math.round(14 + particleIntensity * 14);
+    const perWord = Math.round(10 + particleIntensity * 12);
     for (let wi = prev + 1; wi <= latestIdx; wi++) {
       const node = nodes[wi];
       if (!node) continue;
@@ -1295,29 +1296,31 @@ function WordSpawnBurstPool({
 
         const theta = Math.random() * Math.PI * 2;
         const phi = Math.acos(2 * Math.random() - 1);
-        const speed = (0.75 + Math.random() * 1.95) * (0.65 + node.weight * 0.55);
+        const speed = (0.7 + Math.random() * 1.8) * (0.65 + node.weight * 0.5);
 
         slot.active = true;
         slot.age = 0;
-        slot.life = 0.75 + Math.random() * 0.55;
+        slot.life = 0.72 + Math.random() * 0.5;
         slot.pos.set(
-          node.basePos.x + (Math.random() - 0.5) * 0.35,
-          node.basePos.y + (Math.random() - 0.5) * 0.2,
-          node.basePos.z + (Math.random() - 0.5) * 0.2
+          node.basePos.x + (Math.random() - 0.5) * 0.32,
+          node.basePos.y + (Math.random() - 0.5) * 0.18,
+          node.basePos.z + (Math.random() - 0.5) * 0.18
         );
         slot.vel.set(
           Math.sin(phi) * Math.cos(theta) * speed * 1.25,
           Math.sin(phi) * Math.sin(theta) * speed * 0.85,
           Math.cos(phi) * speed
         );
-        slot.size = 0.11 + Math.random() * 0.16;
+        slot.size = 0.11 + Math.random() * 0.15;
         slot.hot = Math.random() > 0.4 ? 1.0 : 0.45;
       }
     }
   }, [latestIdx, nodes, particleIntensity, slots]);
 
   useFrame((_, dt) => {
-    uniforms.uFocusDist.value = focusDistRef.current;
+    if (matRef.current) {
+      matRef.current.uniforms.uFocusDist.value = focusDistRef.current;
+    }
     const safeDt = Math.min(dt, 0.05);
     const drag = Math.pow(0.16, safeDt);
 
@@ -1354,17 +1357,23 @@ function WordSpawnBurstPool({
       drawCount++;
     }
 
+    if (drawCount === 0 && prevDrawCountRef.current === 0) return;
+    prevDrawCountRef.current = drawCount;
+
     geo.setDrawRange(0, drawCount);
-    attrs.posAttr.needsUpdate = true;
-    attrs.sizeAttr.needsUpdate = true;
-    attrs.alphaAttr.needsUpdate = true;
-    attrs.hotAttr.needsUpdate = true;
+    if (drawCount > 0) {
+      attrs.posAttr.needsUpdate = true;
+      attrs.sizeAttr.needsUpdate = true;
+      attrs.alphaAttr.needsUpdate = true;
+      attrs.hotAttr.needsUpdate = true;
+    }
   });
 
   return (
     <points geometry={geo} frustumCulled={false} renderOrder={3}>
       <shaderMaterial
-        uniforms={uniforms}
+        ref={matRef}
+        uniforms={initialUniforms}
         vertexShader={NODE_POINTS_VERTEX_SHADER}
         fragmentShader={NODE_POINTS_FRAGMENT_SHADER}
         transparent
@@ -1392,24 +1401,23 @@ const DUST_VERTEX_SHADER = /* glsl */ `
   varying float vViewDist;
 
   void main() {
-    vec3 boxSize = vec3(34.0, 22.0, 34.0);
+    vec3 boxSize = vec3(32.0, 20.0, 32.0);
     vec3 drift = vec3(
-      sin(uTime * 0.14 + aPhase) * 0.6,
-      cos(uTime * 0.11 + aPhase * 1.3) * 0.5,
-      sin(uTime * 0.09 + aPhase * 0.7) * 0.6
+      sin(uTime * 0.14 + aPhase) * 0.55,
+      cos(uTime * 0.11 + aPhase * 1.3) * 0.45,
+      sin(uTime * 0.09 + aPhase * 0.7) * 0.55
     ) * uMotionScale;
 
-    // Wrap particles toroidally around camera target so infinite universe never runs empty
     vec3 worldPos = mod(position + drift - uCamCenter + boxSize * 0.5, boxSize) - boxSize * 0.5 + uCamCenter;
     vec4 mvPos = modelViewMatrix * vec4(worldPos, 1.0);
     vViewDist = -mvPos.z;
 
-    float edgeFade = smoothstep(17.0, 9.0, length(worldPos - uCamCenter));
+    float edgeFade = smoothstep(16.0, 8.5, length(worldPos - uCamCenter));
     float twinkle = 0.55 + 0.45 * sin(uTime * 1.4 + aPhase * 3.1);
     vAlpha = edgeFade * twinkle;
     vViolet = aViolet;
 
-    gl_PointSize = clamp(aSize * (220.0 / max(2.0, vViewDist)), 1.0, 14.0);
+    gl_PointSize = clamp(aSize * (210.0 / max(2.0, vViewDist)), 1.0, 12.0);
     gl_Position = projectionMatrix * mvPos;
   }
 `;
@@ -1433,7 +1441,7 @@ const DUST_FRAGMENT_SHADER = /* glsl */ `
     vec3 purpleDust = vec3(0.62, 0.34, 0.98);
     vec3 col = mix(whiteDust, purpleDust, vViolet);
 
-    float alpha = falloff * vAlpha * uIntensity * 0.42;
+    float alpha = falloff * vAlpha * uIntensity * 0.4;
     gl_FragColor = vec4(col * alpha, alpha);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -1468,15 +1476,13 @@ const NEBULA_FRAGMENT_SHADER = /* glsl */ `
     float r = length(c);
     if (r > 1.0) discard;
 
-    float n = noise(vUv * 2.6 + vec2(uTime * 0.03, -uTime * 0.02)) * 0.65
-            + noise(vUv * 5.2 - vec2(uTime * 0.04, uTime * 0.02)) * 0.35;
-
-    float radial = pow(1.0 - r, 2.4);
-    float mask = radial * (0.55 + 0.55 * n);
+    float n = noise(vUv * 2.8 + vec2(uTime * 0.03, -uTime * 0.02));
+    float radial = pow(1.0 - r, 2.5);
+    float mask = radial * (0.58 + 0.5 * n);
 
     vec3 deepPurple = vec3(0.24, 0.07, 0.48);
     vec3 softViolet = vec3(0.45, 0.20, 0.78);
-    vec3 col = mix(deepPurple, softViolet, n) * (1.0 + uPulse * 0.45);
+    vec3 col = mix(deepPurple, softViolet, n) * (1.0 + uPulse * 0.42);
 
     float alpha = mask * uOpacity;
     gl_FragColor = vec4(col * alpha, alpha);
@@ -1484,6 +1490,12 @@ const NEBULA_FRAGMENT_SHADER = /* glsl */ `
     #include <colorspace_fragment>
   }
 `;
+
+const NEBULA_LAYERS = [
+  { pos: [-5.5, 2.4, -14] as [number, number, number], scale: 20, opacity: 0.07 },
+  { pos: [6.0, -2.6, -18] as [number, number, number], scale: 24, opacity: 0.055 },
+  { pos: [0.5, 0.6, -24] as [number, number, number], scale: 28, opacity: 0.06 },
+];
 
 function PitchBlackAtmosphere({
   camTargetRef,
@@ -1501,6 +1513,8 @@ function PitchBlackAtmosphere({
   motionScale: number;
 }) {
   const nebulaGroupRef = useRef<THREE.Group>(null);
+  const dustMatRef = useRef<THREE.ShaderMaterial>(null);
+  const nebulaMatRefs = useRef<(THREE.ShaderMaterial | null)[]>([null, null, null]);
   const pulseRef = useRef(0);
   const prevIdxRef = useRef(latestIdx);
 
@@ -1511,7 +1525,7 @@ function PitchBlackAtmosphere({
     }
   }, [latestIdx]);
 
-  const { dustGeo, dustUniforms, nebulaGeo, nebulaMats } = useMemo(() => {
+  const { dustGeo, dustInitialUniforms, nebulaGeo, nebulaInitialUniforms } = useMemo(() => {
     const rng = createRng(48271);
     const positions = new Float32Array(AMBIENT_DUST_COUNT * 3);
     const sizes = new Float32Array(AMBIENT_DUST_COUNT);
@@ -1519,10 +1533,10 @@ function PitchBlackAtmosphere({
     const violets = new Float32Array(AMBIENT_DUST_COUNT);
 
     for (let i = 0; i < AMBIENT_DUST_COUNT; i++) {
-      positions[i * 3] = (rng() - 0.5) * 34;
-      positions[i * 3 + 1] = (rng() - 0.5) * 22;
-      positions[i * 3 + 2] = (rng() - 0.5) * 34;
-      sizes[i] = 0.09 + rng() * 0.16;
+      positions[i * 3] = (rng() - 0.5) * 32;
+      positions[i * 3 + 1] = (rng() - 0.5) * 20;
+      positions[i * 3 + 2] = (rng() - 0.5) * 32;
+      sizes[i] = 0.09 + rng() * 0.15;
       phases[i] = rng() * Math.PI * 2;
       violets[i] = rng() > 0.45 ? 0.35 + rng() * 0.65 : 0.08;
     }
@@ -1542,17 +1556,17 @@ function PitchBlackAtmosphere({
     };
 
     const nGeo = new THREE.PlaneGeometry(1, 1);
-    const nUniforms = [0.065, 0.05, 0.055].map((op) => ({
+    const nUniforms = NEBULA_LAYERS.map((l) => ({
       uTime: { value: 0 },
       uPulse: { value: 0 },
-      uOpacity: { value: op },
+      uOpacity: { value: l.opacity },
     }));
 
     return {
       dustGeo: dGeo,
-      dustUniforms: dUniforms,
+      dustInitialUniforms: dUniforms,
       nebulaGeo: nGeo,
-      nebulaMats: nUniforms,
+      nebulaInitialUniforms: nUniforms,
     };
   }, []);
 
@@ -1567,21 +1581,27 @@ function PitchBlackAtmosphere({
     const safeDt = Math.min(dt, 0.05);
     pulseRef.current = Math.max(0, pulseRef.current - safeDt * 1.4);
 
-    dustUniforms.uCamCenter.value.copy(camTargetRef.current);
-    dustUniforms.uTime.value = motionScale > 0.001 ? state.clock.elapsedTime : 0;
-    dustUniforms.uMotionScale.value = motionScale;
-    dustUniforms.uIntensity.value = Math.max(0.1, particleIntensity);
-    dustUniforms.uFocusDist.value = focusDistRef.current;
+    if (dustMatRef.current) {
+      const du = dustMatRef.current.uniforms;
+      du.uCamCenter.value.copy(camTargetRef.current);
+      du.uTime.value = motionScale > 0.001 ? state.clock.elapsedTime : 0;
+      du.uMotionScale.value = motionScale;
+      du.uIntensity.value = Math.max(0.1, particleIntensity);
+      du.uFocusDist.value = focusDistRef.current;
+    }
 
     if (nebulaGroupRef.current) {
       nebulaGroupRef.current.position.copy(camTargetRef.current);
       nebulaGroupRef.current.quaternion.copy(state.camera.quaternion);
     }
+
     const glowScale = effectsEnabled ? 1 : 0.25;
-    for (let i = 0; i < nebulaMats.length; i++) {
-      nebulaMats[i].uTime.value = (motionScale > 0.001 ? state.clock.elapsedTime : 0) + i * 7.3;
-      nebulaMats[i].uPulse.value = pulseRef.current;
-      nebulaMats[i].uOpacity.value = [0.075, 0.055, 0.06][i] * glowScale;
+    for (let i = 0; i < NEBULA_LAYERS.length; i++) {
+      const mat = nebulaMatRefs.current[i];
+      if (!mat) continue;
+      mat.uniforms.uTime.value = (motionScale > 0.001 ? state.clock.elapsedTime : 0) + i * 7.3;
+      mat.uniforms.uPulse.value = pulseRef.current;
+      mat.uniforms.uOpacity.value = NEBULA_LAYERS[i].opacity * glowScale;
     }
   });
 
@@ -1590,7 +1610,8 @@ function PitchBlackAtmosphere({
       {particleIntensity > 0.02 && (
         <points geometry={dustGeo} frustumCulled={false} renderOrder={0}>
           <shaderMaterial
-            uniforms={dustUniforms}
+            ref={dustMatRef}
+            uniforms={dustInitialUniforms}
             vertexShader={DUST_VERTEX_SHADER}
             fragmentShader={DUST_FRAGMENT_SHADER}
             transparent
@@ -1600,13 +1621,8 @@ function PitchBlackAtmosphere({
         </points>
       )}
 
-      {/* Faint distant purple atmospheric glows — minimal, subtle depth */}
       <group ref={nebulaGroupRef}>
-        {[
-          { pos: [-5.5, 2.4, -14] as [number, number, number], scale: 20 },
-          { pos: [6.0, -2.6, -18] as [number, number, number], scale: 24 },
-          { pos: [0.5, 0.6, -24] as [number, number, number], scale: 28 },
-        ].map((glow, idx) => (
+        {NEBULA_LAYERS.map((glow, idx) => (
           <mesh
             key={idx}
             geometry={nebulaGeo}
@@ -1615,7 +1631,10 @@ function PitchBlackAtmosphere({
             renderOrder={-1}
           >
             <shaderMaterial
-              uniforms={nebulaMats[idx]}
+              ref={(el) => {
+                nebulaMatRefs.current[idx] = el;
+              }}
+              uniforms={nebulaInitialUniforms[idx]}
               vertexShader={WORD_VERTEX_SHADER}
               fragmentShader={NEBULA_FRAGMENT_SHADER}
               transparent
@@ -1630,7 +1649,7 @@ function PitchBlackAtmosphere({
 }
 
 // ---------------------------------------------------------------------------
-// Cinematic 3D Camera Rig & Post-Processing Pipeline
+// Cinematic 3D Camera Rig & Lightweight Post-Processing Pipeline
 // ---------------------------------------------------------------------------
 
 function NeuralCameraRig({
@@ -1655,7 +1674,6 @@ function NeuralCameraRig({
   const activePos = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const initializedRef = useRef(false);
 
-  // Snap smoothly if track changes
   useEffect(() => {
     initializedRef.current = false;
   }, [nodes]);
@@ -1673,7 +1691,6 @@ function NeuralCameraRig({
     if (activeNode) {
       computeDriftedPos(activeNode, t, motionScale, activePos);
 
-      // Blend look target mostly toward current sung word, pulled slightly toward recent constellation center
       let tailX = 0;
       let tailY = 0;
       let tailZ = 0;
@@ -1698,7 +1715,6 @@ function NeuralCameraRig({
       activePos.set(0, 0, 0);
     }
 
-    // Immediate snap on initial mount or huge seek jump (> 24 units)
     if (!initializedRef.current || smoothTarget.distanceTo(desiredTarget) > 24) {
       smoothTarget.copy(desiredTarget);
       camera.position.set(
@@ -1713,7 +1729,6 @@ function NeuralCameraRig({
       smoothTarget.z = THREE.MathUtils.damp(smoothTarget.z, desiredTarget.z, 2.0, safeDt);
     }
 
-    // Subtle organic 3D orbital drift + parallax
     const orbitX =
       motionScale > 0.001
         ? Math.sin(t * 0.19) * 2.15 * motionScale + pointer.x * 0.75 * motionScale
@@ -1740,7 +1755,6 @@ function NeuralCameraRig({
 
     camTargetRef.current.copy(smoothTarget);
 
-    // Rack optical Depth-of-Field focal distance smoothly onto active word
     const targetFocusDist = activeNode
       ? camera.position.distanceTo(activePos)
       : camera.position.distanceTo(smoothTarget);
@@ -1755,35 +1769,30 @@ function NeuralCameraRig({
   return null;
 }
 
-function NeuralPostFX({ effectsEnabled }: { effectsEnabled: boolean }) {
+function NeuralPostFX() {
   const { gl, scene, camera, size } = useThree();
   const dpr = gl.getPixelRatio();
 
-  const { composer, bloomPass, renderTarget } = useMemo(() => {
+  // Zero-MSAA offscreen buffer saves GPU bandwidth (shaders already use smooth Gaussian AA)
+  const { composer, renderTarget } = useMemo(() => {
     const rt = new THREE.WebGLRenderTarget(size.width, size.height, {
       type: THREE.HalfFloatType,
-      samples: gl.capabilities.isWebGL2 ? Math.min(4, gl.capabilities.maxSamples || 0) : 0,
+      samples: 0,
     });
     const comp = new EffectComposer(gl, rt);
-    const renderPass = new RenderPass(scene, camera);
-    // Restrained purple-lavender bloom: high threshold so only active word + firing synapses glow
-    const bloom = new UnrealBloomPass(
-      new THREE.Vector2(size.width, size.height),
-      effectsEnabled ? 0.44 : 0.12,
-      0.62,
-      0.82
+    comp.addPass(new RenderPass(scene, camera));
+    comp.addPass(
+      new UnrealBloomPass(
+        new THREE.Vector2(size.width, size.height),
+        0.42,
+        0.55,
+        0.84
+      )
     );
-    const outputPass = new OutputPass();
-    comp.addPass(renderPass);
-    comp.addPass(bloom);
-    comp.addPass(outputPass);
-    return { composer: comp, bloomPass: bloom, renderTarget: rt };
+    comp.addPass(new OutputPass());
+    return { composer: comp, renderTarget: rt };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gl, scene, camera]);
-
-  useEffect(() => {
-    bloomPass.strength = effectsEnabled ? 0.44 : 0.1;
-  }, [bloomPass, effectsEnabled]);
 
   useEffect(() => {
     composer.setPixelRatio(dpr);
@@ -1841,22 +1850,13 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
   reducedMotion: boolean;
   shouldAnimate: boolean;
 }) {
-  const { gl } = useThree();
   const camTargetRef = useRef(new THREE.Vector3());
   const focusDistRef = useRef(9.2);
-  const sharedPlaneGeom = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
-
-  const texCache = useMemo(
-    () => createWordTextureCache(gl.capabilities.getMaxAnisotropy()),
-    [gl]
-  );
+  const texCache = useMemo(() => new WordTextureCache(), []);
 
   useEffect(() => {
-    return () => {
-      sharedPlaneGeom.dispose();
-      texCache.disposeAll();
-    };
-  }, [sharedPlaneGeom, texCache]);
+    return () => texCache.disposeAll();
+  }, [texCache]);
 
   const intensityMul =
     settings.cinematicIntensity === "insane"
@@ -1865,8 +1865,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
       ? 0.65
       : 1.0;
   const motionScale = reducedMotion ? 0 : intensityMul;
-
-  const invalidatorKey = `${latestIdx}-${visibleSlice.length}-${settings.fontScale}-${settings.visualEffectsEnabled}`;
+  const invalidatorKey = `${latestIdx}-${visibleSlice.length}-${settings.fontScale}-${settings.visualEffectsEnabled}-${shouldAnimate}`;
 
   return (
     <>
@@ -1907,24 +1906,21 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
         focusDistRef={focusDistRef}
       />
 
-      {visibleSlice.map((node) => {
-        const texEntry = texCache.get(node.text);
-        return (
-          <NeuralWordMesh
-            key={`${node.index}-${node.text}`}
-            node={node}
-            texEntry={texEntry}
-            sharedPlaneGeom={sharedPlaneGeom}
-            posMsRef={posMsRef}
-            activeIdxRef={activeIdxRef}
-            focusDistRef={focusDistRef}
-            fontScale={settings.fontScale}
-            motionScale={motionScale}
-          />
-        );
-      })}
+      {visibleSlice.map((node) => (
+        <NeuralWordMesh
+          key={`${node.index}-${node.text}`}
+          node={node}
+          texCache={texCache}
+          posMsRef={posMsRef}
+          activeIdxRef={activeIdxRef}
+          focusDistRef={focusDistRef}
+          fontScale={settings.fontScale}
+          motionScale={motionScale}
+        />
+      ))}
 
-      <NeuralPostFX effectsEnabled={settings.visualEffectsEnabled} />
+      {/* Only run full multi-pass bloom when visualEffectsEnabled is on; otherwise 1-pass direct render */}
+      {settings.visualEffectsEnabled && <NeuralPostFX />}
       <SceneInvalidator depsKey={invalidatorKey} shouldAnimate={shouldAnimate} />
     </>
   );
@@ -1983,7 +1979,8 @@ export default function NeuralConstellationMode({
 }: NeuralConstellationModeProps) {
   const [webglReady] = useState<boolean>(() => detectWebGLSupport());
   const effectiveReducedMotion = reducedMotion || settings.reducedMotion;
-  const shouldAnimate = isVisible && !effectiveReducedMotion;
+  // Pause 3D render loop when window hidden, reduced-motion, or playback paused (near-zero idle compute)
+  const shouldAnimate = isVisible && !effectiveReducedMotion && playback.isPlaying;
 
   const trackSeed = `${playback.trackId}::${playback.title}::${playback.artist}`;
   const nodes = useMemo(
@@ -1991,7 +1988,6 @@ export default function NeuralConstellationMode({
     [lyrics, trackSeed]
   );
 
-  // Refs updated cleanly every frame without forcing Canvas prop churn
   const posMsRef = useRef<number>(positionMs);
   posMsRef.current = positionMs;
 
@@ -2011,7 +2007,6 @@ export default function NeuralConstellationMode({
   activeIdxRef.current = activeIdx;
 
   // Compute active window of ALREADY-SPAWNED words only (never upcoming words!)
-  // Re-evaluates reactively only when a new word arrives or an old word passes retention.
   const windowSignature = useMemo(() => {
     if (latestIdx < 0) return "empty";
     let firstIdx = Math.max(0, latestIdx - MAX_VISIBLE_WORDS + 1);
@@ -2044,7 +2039,7 @@ export default function NeuralConstellationMode({
         aria-label="Neural Constellation 3D lyrics visualizer"
       >
         <Canvas
-          dpr={[1, 2]}
+          dpr={[1, 1.5]}
           frameloop={shouldAnimate ? "always" : "demand"}
           camera={{ position: [0, 0.5, 9.5], fov: 46, near: 0.1, far: 160 }}
           gl={{

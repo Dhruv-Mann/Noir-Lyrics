@@ -12,8 +12,7 @@ import { findActiveLineIndex } from "./lib/lyricSync";
 import { getModeMeta } from "./lib/modes";
 import { getArtworkSrc, isIdlePlayback } from "./lib/tauri";
 
-// Code-split visual stages
-const RetroSignalMode = lazy(() => import("./components/modes/RetroSignalMode"));
+// Code-split Neural Constellation 3D stage
 const NeuralConstellationMode = lazy(
   () => import("./components/modes/NeuralConstellationMode")
 );
@@ -111,21 +110,8 @@ export function App() {
 
   const renderSyncedVisualizer = () => {
     if (!lyrics) return null;
-    if (settings.visualMode === "neural") {
-      return (
-        <NeuralConstellationMode
-          playback={playback}
-          positionMs={positionMs}
-          lyrics={lyrics}
-          palette={palette}
-          settings={settings}
-          isVisible={isWindowVisible}
-          reducedMotion={effectiveReducedMotion}
-        />
-      );
-    }
     return (
-      <RetroSignalMode
+      <NeuralConstellationMode
         playback={playback}
         positionMs={positionMs}
         lyrics={lyrics}
