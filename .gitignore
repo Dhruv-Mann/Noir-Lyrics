@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Vite / Frontend builds
+dist/
+dist-ssr/
+*.local
+
+# Tauri / Rust build artifacts
+src-tauri/target/
+
+# Internal AI agent / tooling folders & locks
+.agents/
+.team/
+.teams/
+.gemini/
+skills-lock.json
+team.md
+
+# Local databases & environment secrets
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db

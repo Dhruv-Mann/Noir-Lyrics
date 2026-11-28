@@ -1,0 +1,425 @@
+mod demo;
+mod lrc;
+mod lyrics_client;
+mod media_macos;
+mod media_windows;
+mod models;
+mod spotify;
+mod storage;
+
+use demo::DemoPlayer;
+use models::{
+    unix_timestamp_ms, AppSettings, LyricsResult, PlatformCapabilities, PlaybackSource,
+    PlaybackState, SpotifyStatus,
+};
+use reqwest::Client;
+use spotify::SpotifyService;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use storage::Storage;
+use tauri::{AppHandle, Manager, State};
+
+pub struct AppState {
+    pub storage: Arc<Storage>,
+    pub settings: RwLock<AppSettings>,
+    pub demo: DemoPlayer,
+    pub spotify: Arc<SpotifyService>,
+    pub http: Client,
+    pub app_data_dir: PathBuf,
+}
+
+#[tauri::command]
+async fn get_playback_state(state: State<'_, AppState>) -> Result<PlaybackState, String> {
+    resolve_playback_state(&state).await
+}
+
+#[tauri::command]
+async fn control_demo_playback(
+    state: State<'_, AppState>,
+    action: String,
+    value_ms: Option<u64>,
+    track_index: Option<usize>,
+) -> Result<PlaybackState, String> {
+    state.demo.control(&action, value_ms, track_index)
+}
+
+#[tauri::command]
+async fn set_playback_source(
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<PlaybackState, String> {
+    let normalized = normalize_source(&source)?;
+    let updated = {
+        let mut guard = state
+            .settings
+            .write()
+            .map_err(|_| "Settings lock poisoned".to_string())?;
+        guard.prefer_source = normalized.to_string();
+        guard.clone()
+    };
+    state.storage.save_settings(&updated)?;
+    resolve_playback_state(&state).await
+}
+
+#[tauri::command]
+async fn fetch_lyrics(
+    state: State<'_, AppState>,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    duration_ms: Option<u64>,
+) -> Result<LyricsResult, String> {
+    Ok(lyrics_client::fetch_lyrics(
+        &state.http,
+        &state.storage,
+        &title,
+        &artist,
+        album.as_deref(),
+        duration_ms,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    state
+        .settings
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "Settings lock poisoned".to_string())
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> Result<AppSettings, String> {
+    settings.visual_mode = storage::normalize_visual_mode(&settings.visual_mode);
+    settings.prefer_source = normalize_source(&settings.prefer_source)?.to_string();
+    settings.animation_intensity = settings.animation_intensity.clamp(0.0, 2.0);
+    settings.particle_intensity = settings.particle_intensity.clamp(0.0, 2.0);
+    settings.font_scale = settings.font_scale.clamp(0.6, 2.0);
+    settings.spotify_client_id = settings.spotify_client_id.trim().to_string();
+
+    state.storage.save_settings(&settings)?;
+    if let Ok(mut guard) = state.settings.write() {
+        *guard = settings.clone();
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn get_spotify_status(state: State<'_, AppState>) -> Result<SpotifyStatus, String> {
+    let client_id = state
+        .settings
+        .read()
+        .map(|g| g.spotify_client_id.clone())
+        .map_err(|_| "Settings lock poisoned".to_string())?;
+    Ok(state.spotify.status_for_client(&state.storage, &client_id))
+}
+
+#[tauri::command]
+async fn start_spotify_auth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<SpotifyStatus, String> {
+    let trimmed = client_id.trim().to_string();
+    if !trimmed.is_empty() {
+        if let Ok(mut guard) = state.settings.write() {
+            guard.spotify_client_id = trimmed.clone();
+        }
+    }
+    state
+        .spotify
+        .start_auth(app, state.http.clone(), Arc::clone(&state.storage), trimmed)
+        .await
+}
+
+#[tauri::command]
+async fn disconnect_spotify(state: State<'_, AppState>) -> Result<SpotifyStatus, String> {
+    let client_id = state
+        .settings
+        .read()
+        .map(|g| g.spotify_client_id.clone())
+        .map_err(|_| "Settings lock poisoned".to_string())?;
+    state.spotify.disconnect(&state.storage, &client_id)
+}
+
+#[tauri::command]
+async fn get_platform_capabilities(
+    state: State<'_, AppState>,
+) -> Result<PlatformCapabilities, String> {
+    let os = std::env::consts::OS.to_string();
+    let gsmtc_supported = cfg!(target_os = "windows");
+    let apple_music_supported = cfg!(target_os = "windows") || cfg!(target_os = "macos");
+
+    let mut limitations = vec![
+        "Spotify PKCE requires your own Spotify Developer App Client ID with redirect URI http://127.0.0.1:43821/callback.".to_string(),
+        "LRCLIB is community-maintained; obscure or brand-new tracks may return plain lyrics or no lyrics.".to_string(),
+    ];
+
+    if cfg!(target_os = "windows") {
+        limitations.push(
+            "Windows GSMTC position updates lazily on some players; VERSE interpolates smoothly between polls.".to_string(),
+        );
+        limitations.push(
+            "Apple Music on Windows is detected via its Windows Media Session (GSMTC).".to_string(),
+        );
+    } else if cfg!(target_os = "macos") {
+        limitations.push(
+            "Apple Music on macOS is queried via Music.app when running; artwork thumbnails are not available via AppleScript.".to_string(),
+        );
+    } else {
+        limitations.push(
+            "System media detection (GSMTC) is only available on Windows; use Spotify Connect or Demo Mode on this OS.".to_string(),
+        );
+    }
+
+    Ok(PlatformCapabilities {
+        os,
+        gsmtc_supported,
+        apple_music_supported,
+        spotify_pkce_supported: true,
+        app_data_dir: state.app_data_dir.to_string_lossy().into_owned(),
+        limitations,
+    })
+}
+
+async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, String> {
+    let (prefer_source, spotify_client_id) = {
+        let guard = state
+            .settings
+            .read()
+            .map_err(|_| "Settings lock poisoned".to_string())?;
+        (guard.prefer_source.clone(), guard.spotify_client_id.clone())
+    };
+    let demo_count = state.demo.track_count();
+
+    match prefer_source.as_str() {
+        "demo" => Ok(state.demo.current_state()),
+        "spotify" => {
+            let status = state
+                .spotify
+                .status_for_client(&state.storage, &spotify_client_id);
+            if !status.configured || !status.connected {
+                return Ok(idle_playback_state(
+                    PlaybackSource::Spotify,
+                    "Spotify Not Connected",
+                    "Connect Spotify PKCE in Settings",
+                    Some("Spotify"),
+                    Some(
+                        status
+                            .last_error
+                            .unwrap_or_else(|| "Configure your Spotify Client ID and connect in Settings".to_string()),
+                    ),
+                    demo_count,
+                ));
+            }
+            match state
+                .spotify
+                .get_playback_with_client_id(
+                    &state.http,
+                    &state.storage,
+                    &spotify_client_id,
+                    demo_count,
+                )
+                .await
+            {
+                Ok(Some(pb)) => Ok(pb),
+                Ok(None) => Ok(idle_playback_state(
+                    PlaybackSource::Spotify,
+                    "Nothing Playing on Spotify",
+                    "Spotify Connect",
+                    Some("Spotify"),
+                    Some("Start playing a track in Spotify to sync lyrics".to_string()),
+                    demo_count,
+                )),
+                Err(err) => Ok(idle_playback_state(
+                    PlaybackSource::Spotify,
+                    "Spotify Unavailable",
+                    "Spotify Connect",
+                    Some("Spotify"),
+                    Some(err),
+                    demo_count,
+                )),
+            }
+        }
+        "apple_music" => {
+            if let Some(pb) = query_apple_music_platform().await {
+                return Ok(pb);
+            }
+            let hint = if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
+                "Open Apple Music and play a track to sync lyrics"
+            } else {
+                "Apple Music desktop detection is supported on Windows (GSMTC) and macOS (Music.app)"
+            };
+            Ok(idle_playback_state(
+                PlaybackSource::AppleMusic,
+                "Apple Music Not Active",
+                "Apple Music",
+                Some("Apple Music"),
+                Some(hint.to_string()),
+                demo_count,
+            ))
+        }
+        "system" => {
+            if let Some(pb) = query_system_media_platform().await {
+                return Ok(pb);
+            }
+            Ok(idle_playback_state(
+                PlaybackSource::SystemMedia,
+                "No Active Media Session",
+                "System Media",
+                None,
+                Some("Play music in Spotify, Apple Music, or a browser to sync".to_string()),
+                demo_count,
+            ))
+        }
+        // "auto"
+        _ => {
+            if !spotify_client_id.trim().is_empty() {
+                let status = state
+                    .spotify
+                    .status_for_client(&state.storage, &spotify_client_id);
+                if status.configured && status.connected {
+                    if let Ok(Some(pb)) = state
+                        .spotify
+                        .get_playback_with_client_id(
+                            &state.http,
+                            &state.storage,
+                            &spotify_client_id,
+                            demo_count,
+                        )
+                        .await
+                    {
+                        if pb.is_playing {
+                            return Ok(pb);
+                        }
+                    }
+                }
+            }
+
+            if let Some(pb) = query_system_media_platform().await {
+                return Ok(pb);
+            }
+
+            Ok(state.demo.current_state())
+        }
+    }
+}
+
+async fn query_system_media_platform() -> Option<PlaybackState> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(Some(pb)) = media_windows::get_active_media().await {
+            return Some(pb);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(pb)) = media_macos::get_apple_music_media().await {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+async fn query_apple_music_platform() -> Option<PlaybackState> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(Some(pb)) = media_windows::get_apple_music_media().await {
+            return Some(pb);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(pb)) = media_macos::get_apple_music_media().await {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn idle_playback_state(
+    source: PlaybackSource,
+    title: &str,
+    artist: &str,
+    source_app: Option<&str>,
+    status_message: Option<String>,
+    demo_track_count: usize,
+) -> PlaybackState {
+    PlaybackState {
+        source,
+        is_playing: false,
+        track_id: format!("idle:{source:?}"),
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album: None,
+        duration_ms: 0,
+        position_ms: 0,
+        artwork_url: None,
+        artwork_base64: None,
+        timestamp_unix_ms: unix_timestamp_ms(),
+        source_app: source_app.map(str::to_string),
+        status_message,
+        demo_track_index: None,
+        demo_track_count,
+    }
+}
+
+fn normalize_source(source: &str) -> Result<&'static str, String> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto"),
+        "demo" => Ok("demo"),
+        "system" | "systemmedia" | "system_media" => Ok("system"),
+        "spotify" => Ok("spotify"),
+        "apple_music" | "applemusic" | "apple-music" => Ok("apple_music"),
+        other => Err(format!(
+            "Unsupported playback source '{other}'. Expected auto, demo, system, spotify, or apple_music."
+        )),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Failed to resolve Tauri app_data_dir: {e}"))?;
+            let db_path = storage::db_path_in_dir(&app_data_dir);
+            let storage = Arc::new(Storage::new(db_path)?);
+            let initial_settings = storage.load_settings()?;
+            let http = Client::builder()
+                .build()
+                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+            app.manage(AppState {
+                storage,
+                settings: RwLock::new(initial_settings),
+                demo: DemoPlayer::new(),
+                spotify: Arc::new(SpotifyService::new()),
+                http,
+                app_data_dir,
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_playback_state,
+            control_demo_playback,
+            set_playback_source,
+            fetch_lyrics,
+            get_settings,
+            save_settings,
+            get_spotify_status,
+            start_spotify_auth,
+            disconnect_spotify,
+            get_platform_capabilities,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running VERSE Tauri application");
+}
