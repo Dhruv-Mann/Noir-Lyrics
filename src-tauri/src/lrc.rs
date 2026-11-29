@@ -60,11 +60,11 @@ pub fn parse_lrc_document(input: &str, total_duration_ms: Option<u64>) -> Parsed
             continue;
         }
 
-        let content = rest.trim().to_string();
+        let content = rest.trim();
         for ts in line_timestamps {
             raw_lines.push(RawLine {
                 raw_time_ms: ts,
-                content: content.clone(),
+                content: content.to_string(),
             });
         }
     }
@@ -182,9 +182,13 @@ fn parse_metadata_tag(tag: &str, doc: &mut ParsedLrc) -> bool {
             true
         }
         "offset" => {
-            let compact: String = val_trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-            if let Ok(ms) = compact.parse::<i64>() {
+            if let Ok(ms) = val_trimmed.parse::<i64>() {
                 doc.offset_ms = ms;
+            } else {
+                let compact: String = val_trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+                if let Ok(ms) = compact.parse::<i64>() {
+                    doc.offset_ms = ms;
+                }
             }
             true
         }
@@ -355,19 +359,20 @@ pub(crate) fn synthesize_proportional_words(
     let synth_end_ms = line_end_ms.min(line_time_ms.saturating_add(estimated_sung_span));
     let total_span = synth_end_ms.saturating_sub(line_time_ms);
 
-    let weights: Vec<usize> = tokens
+    let total_weight: usize = tokens
         .iter()
         .map(|t| t.chars().count().max(1))
-        .collect();
-    let total_weight: usize = weights.iter().sum::<usize>().max(1);
+        .sum::<usize>()
+        .max(1);
 
     let mut words = Vec::with_capacity(tokens.len());
     let mut accum_weight = 0usize;
     let count = tokens.len();
 
     for (idx, token) in tokens.iter().enumerate() {
+        let weight = token.chars().count().max(1);
         let start_offset = (total_span as u128 * accum_weight as u128 / total_weight as u128) as u64;
-        accum_weight += weights[idx];
+        accum_weight += weight;
         let end_offset = if idx + 1 == count {
             total_span
         } else {

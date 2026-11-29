@@ -39,9 +39,6 @@ struct LrclibRecord {
 #[serde(rename_all = "camelCase")]
 struct LyricsPlusResponse {
     provider: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    sync_type: Option<String>,
     instrumental: Option<bool>,
     lyrics: Option<Vec<LyricsPlusLine>>,
     lines: Option<Vec<LyricsPlusLine>>,
@@ -148,41 +145,84 @@ pub async fn fetch_lyrics(
     let clean_a = clean_artist_name(raw_artist);
     let clean_alb = album.map(clean_album_name).filter(|s| !s.is_empty());
 
-    // 3. Query fast word-synced & synced providers concurrently (~0.4-1.2s total instead of 30s sequential).
-    let (lyricsplus_res, karalyr_res, lrclib_res) = tokio::join!(
-        query_lyricsplus(http, &clean_t, &clean_a, clean_alb.as_deref(), duration_ms),
-        query_karalyr(http, &clean_t, &clean_a, duration_ms),
-        query_lrclib(http, raw_title, raw_artist, &clean_t, &clean_a, clean_alb.as_deref(), duration_ms),
-    );
+    // 3. Query fast word-synced & synced providers concurrently; return immediately on a native word-synced hit
+    //    and abort slower in-flight requests so track switches never stall behind dead mirrors.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<LyricsResult>>(3);
 
-    let mut ranked: Vec<(i32, LyricsResult)> = Vec::new();
-    for cand in [lyricsplus_res, karalyr_res, lrclib_res].into_iter().flatten() {
-        let score = quality_rank(&cand);
-        ranked.push((score, cand));
+    let h1 = {
+        let http = http.clone();
+        let t = clean_t.clone();
+        let a = clean_a.clone();
+        let alb = clean_alb.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let res = query_lyricsplus(&http, &t, &a, alb.as_deref(), duration_ms).await;
+            let _ = tx.send(res).await;
+        })
+    };
+    let h2 = {
+        let http = http.clone();
+        let t = clean_t.clone();
+        let a = clean_a.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let res = query_karalyr(&http, &t, &a, duration_ms).await;
+            let _ = tx.send(res).await;
+        })
+    };
+    let h3 = {
+        let http = http.clone();
+        let rt = raw_title.to_string();
+        let ra = raw_artist.to_string();
+        let t = clean_t.clone();
+        let a = clean_a.clone();
+        let alb = clean_alb.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let res = query_lrclib(&http, &rt, &ra, &t, &a, alb.as_deref(), duration_ms).await;
+            let _ = tx.send(res).await;
+        })
+    };
+    drop(tx);
+
+    let mut best: Option<(i32, LyricsResult)> = None;
+    while let Some(maybe_cand) = rx.recv().await {
+        if let Some(cand) = maybe_cand {
+            let score = quality_rank(&cand);
+            if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                best = Some((score, cand));
+            }
+            if score >= 100 {
+                h1.abort();
+                h2.abort();
+                h3.abort();
+                break;
+            }
+        }
     }
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
 
-    // Only skip NetEase fallback if we already have synced lyrics (ideally native word-synced).
-    let has_synced = ranked
-        .first()
+    // Only skip NetEase fallback if we already have synced lyrics.
+    let has_synced = best
+        .as_ref()
         .is_some_and(|(_, res)| res.status == LyricsStatus::Synced && !res.synced_lines.is_empty());
 
     if !has_synced {
         if let Some(netease_res) = query_netease(http, &clean_t, &clean_a, duration_ms).await {
             let score = quality_rank(&netease_res);
-            ranked.push((score, netease_res));
-            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                best = Some((score, netease_res));
+            }
         }
     }
 
-    if let Some((_, best)) = ranked.into_iter().next() {
+    if let Some((_, winner)) = best {
         if matches!(
-            best.status,
+            winner.status,
             LyricsStatus::Synced | LyricsStatus::Plain | LyricsStatus::Instrumental
         ) {
-            let _ = storage.save_cached_lyrics(&cache_key, &best);
+            let _ = storage.save_cached_lyrics(&cache_key, &winner);
         }
-        return best;
+        return winner;
     }
 
     not_found_result(
@@ -327,12 +367,13 @@ pub fn clean_track_title(raw: &str) -> String {
     let mut s = raw.trim().to_string();
 
     let strip_groups = |input: &mut String| loop {
-        let trimmed = input.trim_end().to_string();
-        let removed = strip_trailing_noise_group(&trimmed, '(', ')')
-            .or_else(|| strip_trailing_noise_group(&trimmed, '[', ']'))
-            .map(str::to_string);
-        match removed {
-            Some(next) if next != trimmed => *input = next,
+        let trimmed_len = input.trim_end().len();
+        input.truncate(trimmed_len);
+        let new_len = strip_trailing_noise_group(input, '(', ')')
+            .or_else(|| strip_trailing_noise_group(input, '[', ']'))
+            .map(str::len);
+        match new_len {
+            Some(len) if len < input.len() => input.truncate(len),
             _ => break,
         }
     };
@@ -371,7 +412,13 @@ pub fn clean_track_title(raw: &str) -> String {
     // Pass 2: Strip any `(feat. ...)` exposed after removing `- Remastered ...`.
     strip_groups(&mut s);
 
-    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut cleaned = String::with_capacity(s.len());
+    for (idx, word) in s.split_whitespace().enumerate() {
+        if idx > 0 {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(word);
+    }
     if cleaned.is_empty() {
         raw.trim().to_string()
     } else {
@@ -485,25 +532,46 @@ async fn query_lyricsplus(
         params.push(("duration", ((dur_ms / 1000).max(1)).to_string()));
     }
 
-    for mirror in LYRICSPLUS_MIRRORS {
-        let Ok(resp) = http
-            .get(*mirror)
-            .header("User-Agent", VERSE_USER_AGENT)
-            .timeout(Duration::from_secs(5))
-            .query(&params)
-            .send()
-            .await
-        else {
-            continue;
-        };
+    // Race all LyricsPlus mirrors concurrently so a single dead mirror never adds 5-10s of latency.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<LyricsResult>>(LYRICSPLUS_MIRRORS.len());
+    let shared_params = std::sync::Arc::new(params);
+    let mut handles = Vec::with_capacity(LYRICSPLUS_MIRRORS.len());
 
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(payload) = resp.json::<LyricsPlusResponse>().await else {
-            continue;
-        };
-        if let Some(parsed) = parse_lyricsplus_payload(payload, title, artist) {
+    for mirror in LYRICSPLUS_MIRRORS {
+        let http = http.clone();
+        let params = std::sync::Arc::clone(&shared_params);
+        let title = title.to_string();
+        let artist = artist.to_string();
+        let mirror_url = *mirror;
+        let tx = tx.clone();
+
+        handles.push(tokio::spawn(async move {
+            let result = async {
+                let resp = http
+                    .get(mirror_url)
+                    .header("User-Agent", VERSE_USER_AGENT)
+                    .timeout(Duration::from_millis(3500))
+                    .query(params.as_ref())
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let payload = resp.json::<LyricsPlusResponse>().await.ok()?;
+                parse_lyricsplus_payload(payload, &title, &artist)
+            }
+            .await;
+            let _ = tx.send(result).await;
+        }));
+    }
+    drop(tx);
+
+    while let Some(maybe_res) = rx.recv().await {
+        if let Some(parsed) = maybe_res {
+            for h in handles {
+                h.abort();
+            }
             return Some(parsed);
         }
     }
@@ -541,15 +609,6 @@ fn parse_lyricsplus_payload(
     if raw_lines.is_empty() {
         return None;
     }
-
-    let is_word_payload = payload
-        .kind
-        .as_deref()
-        .is_some_and(|k| k.eq_ignore_ascii_case("word"))
-        || payload
-            .sync_type
-            .as_deref()
-            .is_some_and(|k| k.to_ascii_uppercase().contains("WORD"));
 
     let mut synced_lines: Vec<LyricLine> = Vec::with_capacity(raw_lines.len());
 
@@ -594,7 +653,6 @@ fn parse_lyricsplus_payload(
             continue;
         }
 
-        let _ = is_word_payload;
         synced_lines.push(LyricLine {
             index: synced_lines.len(),
             time_ms: start_ms,
@@ -773,10 +831,12 @@ async fn query_lrclib(
         get_params.push(("duration", ((dur_ms / 1000).max(1)).to_string()));
     }
 
+    let mut best: Option<LyricsResult> = None;
+
     if let Ok(resp) = http
         .get(LRCLIB_GET_URL)
         .header("User-Agent", VERSE_USER_AGENT)
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_millis(4500))
         .query(&get_params)
         .send()
         .await
@@ -787,12 +847,14 @@ async fn query_lrclib(
                 if mapped.status == LyricsStatus::Synced {
                     return Some(mapped);
                 }
+                if matches!(mapped.status, LyricsStatus::Plain | LyricsStatus::Instrumental) {
+                    best = Some(mapped);
+                }
             }
         }
     }
 
     // Attempt 2: `/api/search` with structured track_name + artist_name (cleaned)
-    let mut best: Option<LyricsResult> = None;
     if !clean_title.is_empty() {
         let mut search_params: Vec<(&str, String)> = vec![("track_name", clean_title.to_string())];
         if !clean_artist.is_empty() {
@@ -802,13 +864,15 @@ async fn query_lrclib(
             if hit.status == LyricsStatus::Synced {
                 return Some(hit);
             }
-            best = Some(hit);
+            if quality_rank(&hit) > best.as_ref().map_or(0, quality_rank) {
+                best = Some(hit);
+            }
         }
     }
 
-    // Attempt 3: `/api/search?q=<title> <artist>` free-text fallback (catches mismatches/splits)
+    // Attempt 3: `/api/search?q=<title> <artist>` free-text fallback (only if artist adds signal)
     let free_query = format!("{clean_title} {clean_artist}").trim().to_string();
-    if !free_query.is_empty() {
+    if !free_query.is_empty() && !clean_artist.is_empty() {
         let q_params = vec![("q", free_query)];
         if let Some(hit) = run_lrclib_search(http, &q_params, raw_title, raw_artist, duration_ms).await {
             if quality_rank(&hit) > best.as_ref().map_or(0, quality_rank) {
@@ -1183,15 +1247,26 @@ fn split_plain_lines(raw: &str) -> Vec<String> {
 }
 
 fn build_cache_key(title: &str, artist: &str) -> String {
-    format!("{}::{}", normalize_key_part(artist), normalize_key_part(title))
+    let mut out = String::with_capacity(artist.len() + title.len() + 2);
+    push_normalized_part(&mut out, artist);
+    out.push_str("::");
+    push_normalized_part(&mut out, title);
+    out
 }
 
-fn normalize_key_part(s: &str) -> String {
-    s.trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+fn push_normalized_part(out: &mut String, s: &str) {
+    let mut first = true;
+    for token in s.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        for ch in token.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

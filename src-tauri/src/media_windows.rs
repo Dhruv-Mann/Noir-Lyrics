@@ -146,6 +146,8 @@ mod imp {
 
     static ARTWORK_CACHE: Mutex<Vec<ArtworkCacheEntry>> = Mutex::new(Vec::new());
     static TIMELINE_TRACKER: Mutex<Option<TimelineTracker>> = Mutex::new(None);
+    static SESSION_MANAGER: Mutex<Option<GlobalSystemMediaTransportControlsSessionManager>> =
+        Mutex::new(None);
 
     const MAX_ARTWORK_CACHE_ENTRIES: usize = 24;
     const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
@@ -157,46 +159,93 @@ mod imp {
             .map_err(|e| format!("Windows GSMTC task failed: {e}"))?
     }
 
-    fn query_media_sync(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    fn get_or_init_manager(
+        force_refresh: bool,
+    ) -> Result<GlobalSystemMediaTransportControlsSessionManager, String> {
+        if !force_refresh {
+            if let Ok(guard) = SESSION_MANAGER.lock() {
+                if let Some(mgr) = guard.as_ref() {
+                    return Ok(mgr.clone());
+                }
+            }
+        }
+
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .map_err(|e| format!("Failed to request Windows GSMTC session manager: {e}"))?
             .get()
             .map_err(|e| format!("Failed to await Windows GSMTC session manager: {e}"))?;
 
-        let selected_session = if apple_music_only {
-            find_apple_music_session(&manager)?
+        if let Ok(mut guard) = SESSION_MANAGER.lock() {
+            *guard = Some(manager.clone());
+        }
+        Ok(manager)
+    }
+
+    fn invalidate_manager() {
+        if let Ok(mut guard) = SESSION_MANAGER.lock() {
+            *guard = None;
+        }
+    }
+
+    fn query_media_sync(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+        let manager = get_or_init_manager(false)?;
+        match query_with_manager(&manager, apple_music_only) {
+            Ok(res) => Ok(res),
+            Err(_) => {
+                // Cached COM proxy may have disconnected; re-acquire once and retry.
+                invalidate_manager();
+                let fresh = get_or_init_manager(true)?;
+                query_with_manager(&fresh, apple_music_only)
+            }
+        }
+    }
+
+    fn query_with_manager(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+        apple_music_only: bool,
+    ) -> Result<Option<PlaybackState>, String> {
+        let selected = if apple_music_only {
+            find_apple_music_session(manager)?
         } else {
             let current = manager.GetCurrentSession().ok();
-            let current_playing = current
+            let current_status = current
                 .as_ref()
                 .and_then(|s| s.GetPlaybackInfo().ok())
-                .and_then(|p| p.PlaybackStatus().ok())
-                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                .unwrap_or(false);
+                .and_then(|p| p.PlaybackStatus().ok());
+            let current_playing =
+                current_status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
 
             if current_playing {
-                current
+                current.map(|s| (s, None, current_status))
             } else {
                 // Prefer any actively Playing session (e.g. Spotify/Apple Music) over a paused browser tab.
-                find_any_active_session(&manager, true)?.or(current)
+                find_any_active_session(manager, true)?
+                    .or_else(|| current.map(|s| (s, None, current_status)))
             }
         };
 
-        let Some(session) = selected_session else {
+        let Some((session, known_app_id, known_status)) = selected else {
             return Ok(None);
         };
 
-        read_session_state(&session)
+        read_session_state(&session, known_app_id, known_status)
     }
 
     fn find_apple_music_session(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
-    ) -> Result<Option<GlobalSystemMediaTransportControlsSession>, String> {
-        let Ok(sessions) = manager.GetSessions() else {
-            return Ok(None);
-        };
+    ) -> Result<
+        Option<(
+            GlobalSystemMediaTransportControlsSession,
+            Option<String>,
+            Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>,
+        )>,
+        String,
+    > {
+        let sessions = manager
+            .GetSessions()
+            .map_err(|e| format!("Failed to enumerate GSMTC sessions: {e}"))?;
         let count = sessions.Size().unwrap_or(0);
-        let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+        let mut fallback = None;
 
         for i in 0..count {
             let Ok(session) = sessions.GetAt(i) else {
@@ -209,16 +258,15 @@ mod imp {
             if !is_apple_music_app_id(&app_id) {
                 continue;
             }
-            let is_playing = session
+            let status = session
                 .GetPlaybackInfo()
                 .and_then(|p| p.PlaybackStatus())
-                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                .unwrap_or(false);
-            if is_playing {
-                return Ok(Some(session));
+                .ok();
+            if status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                return Ok(Some((session, Some(app_id), status)));
             }
             if fallback.is_none() {
-                fallback = Some(session);
+                fallback = Some((session, Some(app_id), status));
             }
         }
 
@@ -228,55 +276,66 @@ mod imp {
     fn find_any_active_session(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
         playing_only: bool,
-    ) -> Result<Option<GlobalSystemMediaTransportControlsSession>, String> {
-        let Ok(sessions) = manager.GetSessions() else {
-            return Ok(None);
-        };
+    ) -> Result<
+        Option<(
+            GlobalSystemMediaTransportControlsSession,
+            Option<String>,
+            Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>,
+        )>,
+        String,
+    > {
+        let sessions = manager
+            .GetSessions()
+            .map_err(|e| format!("Failed to enumerate GSMTC sessions: {e}"))?;
         let count = sessions.Size().unwrap_or(0);
-        let mut fallback_playing: Option<GlobalSystemMediaTransportControlsSession> = None;
+        let mut fallback_playing = None;
 
         for i in 0..count {
             let Ok(session) = sessions.GetAt(i) else {
                 continue;
             };
-            let is_playing = session
+            let status = session
                 .GetPlaybackInfo()
                 .and_then(|p| p.PlaybackStatus())
-                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                .unwrap_or(false);
-            if is_playing {
+                .ok();
+            if status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
                 let app_id = session
                     .SourceAppUserModelId()
-                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .map(|s| s.to_string_lossy())
                     .unwrap_or_default();
-                if app_id.contains("spotify")
-                    || is_apple_music_app_id(&app_id)
-                    || app_id.contains("tidal")
+                let lower = app_id.to_ascii_lowercase();
+                if lower.contains("spotify")
+                    || is_apple_music_app_id(&lower)
+                    || lower.contains("tidal")
                 {
-                    return Ok(Some(session));
+                    return Ok(Some((session, Some(app_id), status)));
                 }
                 if fallback_playing.is_none() {
-                    fallback_playing = Some(session);
+                    fallback_playing = Some((session, Some(app_id), status));
                 }
             }
         }
         if fallback_playing.is_some() || playing_only {
             return Ok(fallback_playing);
         }
-        Ok(sessions.GetAt(0).ok())
+        Ok(sessions.GetAt(0).ok().map(|s| (s, None, None)))
     }
 
     fn read_session_state(
         session: &GlobalSystemMediaTransportControlsSession,
+        known_app_id: Option<String>,
+        known_status: Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>,
     ) -> Result<Option<PlaybackState>, String> {
-        let playback_info = match session.GetPlaybackInfo() {
-            Ok(info) => info,
-            Err(_) => return Ok(None),
+        let status = match known_status {
+            Some(st) => st,
+            None => {
+                let Ok(info) = session.GetPlaybackInfo() else {
+                    return Ok(None);
+                };
+                info.PlaybackStatus()
+                    .unwrap_or(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed)
+            }
         };
-
-        let status = playback_info
-            .PlaybackStatus()
-            .unwrap_or(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed);
 
         if matches!(
             status,
@@ -323,10 +382,13 @@ mod imp {
             return Ok(None);
         }
 
-        let app_id = session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_default();
+        let app_id = match known_app_id {
+            Some(id) => id,
+            None => session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
+        };
         let is_apple_music = is_apple_music_app_id(&app_id);
 
         let (source, source_app, status_message) = if is_apple_music {

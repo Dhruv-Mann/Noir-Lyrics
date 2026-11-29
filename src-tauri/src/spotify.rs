@@ -134,6 +134,19 @@ impl SpotifyService {
         Ok(loaded)
     }
 
+    /// Returns `true` if Spotify tokens exist in cache/SQLite without cloning token strings.
+    pub fn has_tokens(&self, storage: &Storage) -> bool {
+        if let Ok(guard) = self.cached_tokens.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.is_some();
+            }
+        }
+        let loaded = storage.load_spotify_tokens().ok().flatten();
+        let has = loaded.is_some();
+        self.set_cached_tokens(loaded);
+        has
+    }
+
     /// Computes current `SpotifyStatus` using an already-loaded `client_id` (zero settings DB reads).
     pub fn status_for_client(&self, storage: &Storage, client_id: &str) -> SpotifyStatus {
         let configured = !client_id.trim().is_empty();
@@ -258,10 +271,10 @@ impl SpotifyService {
         client_id: &str,
         demo_track_count: usize,
     ) -> Result<Option<PlaybackState>, String> {
-        // Return fresh cached poll (< 450ms old) with local elapsed interpolation to stay well under rate limits.
+        // Return fresh cached poll (< 700ms old) with local elapsed interpolation to stay well under rate limits.
         if let Ok(guard) = self.last_poll.lock() {
             if let Some(cached) = guard.as_ref() {
-                if cached.fetched_at.elapsed() < Duration::from_millis(450) {
+                if cached.fetched_at.elapsed() < Duration::from_millis(700) {
                     return Ok(cached.state.as_ref().map(|st| {
                         let mut interpolated = st.clone();
                         if interpolated.is_playing {

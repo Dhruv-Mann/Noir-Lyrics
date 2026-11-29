@@ -16,7 +16,7 @@ use models::{
 use reqwest::Client;
 use spotify::SpotifyService;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use storage::Storage;
 use tauri::{AppHandle, Manager, State};
 
@@ -25,8 +25,24 @@ pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub demo: DemoPlayer,
     pub spotify: Arc<SpotifyService>,
-    pub http: Client,
+    http: OnceLock<Client>,
     pub app_data_dir: PathBuf,
+}
+
+impl AppState {
+    /// Lazily initializes the shared pooled HTTP client on first network call so startup is instant.
+    pub fn http(&self) -> Result<&Client, String> {
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        let built = Client::builder()
+            .pool_max_idle_per_host(2)
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        let _ = self.http.set(built);
+        Ok(self.http.get().expect("OnceLock initialized"))
+    }
 }
 
 #[tauri::command]
@@ -72,7 +88,7 @@ async fn fetch_lyrics(
     force_refresh: Option<bool>,
 ) -> Result<LyricsResult, String> {
     Ok(lyrics_client::fetch_lyrics(
-        &state.http,
+        state.http()?,
         &state.storage,
         &title,
         &artist,
@@ -89,7 +105,7 @@ async fn search_lyrics(
     query: String,
     duration_ms: Option<u64>,
 ) -> Result<Vec<LyricsCandidate>, String> {
-    lyrics_client::search_lyrics_candidates(&state.http, &query, duration_ms).await
+    lyrics_client::search_lyrics_candidates(state.http()?, &query, duration_ms).await
 }
 
 #[tauri::command]
@@ -100,7 +116,7 @@ async fn apply_lyrics_candidate(
     candidate: LyricsCandidate,
 ) -> Result<LyricsResult, String> {
     lyrics_client::apply_lyrics_candidate(
-        &state.http,
+        state.http()?,
         &state.storage,
         &track_title,
         &track_artist,
@@ -160,9 +176,10 @@ async fn start_spotify_auth(
             guard.spotify_client_id = trimmed.clone();
         }
     }
+    let http = state.http()?.clone();
     state
         .spotify
-        .start_auth(app, state.http.clone(), Arc::clone(&state.storage), trimmed)
+        .start_auth(app, http, Arc::clone(&state.storage), trimmed)
         .await
 }
 
@@ -245,10 +262,11 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
                     demo_count,
                 ));
             }
+            let http = state.http()?;
             match state
                 .spotify
                 .get_playback_with_client_id(
-                    &state.http,
+                    http,
                     &state.storage,
                     &spotify_client_id,
                     demo_count,
@@ -307,15 +325,12 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
         }
         // "auto"
         _ => {
-            if !spotify_client_id.trim().is_empty() {
-                let status = state
-                    .spotify
-                    .status_for_client(&state.storage, &spotify_client_id);
-                if status.configured && status.connected {
+            if !spotify_client_id.trim().is_empty() && state.spotify.has_tokens(&state.storage) {
+                if let Ok(http) = state.http() {
                     if let Ok(Some(pb)) = state
                         .spotify
                         .get_playback_with_client_id(
-                            &state.http,
+                            http,
                             &state.storage,
                             &spotify_client_id,
                             demo_count,
@@ -436,18 +451,13 @@ pub fn run() {
             let db_path = storage::db_path_in_dir(&app_data_dir);
             let storage = Arc::new(Storage::new(db_path)?);
             let initial_settings = storage.load_settings()?;
-            let http = Client::builder()
-                .pool_max_idle_per_host(2)
-                .tcp_keepalive(std::time::Duration::from_secs(30))
-                .build()
-                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
             app.manage(AppState {
                 storage,
                 settings: RwLock::new(initial_settings),
                 demo: DemoPlayer::new(),
                 spotify: Arc::new(SpotifyService::new()),
-                http,
+                http: OnceLock::new(),
                 app_data_dir,
             });
 

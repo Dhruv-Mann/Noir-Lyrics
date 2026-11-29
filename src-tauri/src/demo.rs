@@ -4,7 +4,7 @@ use crate::models::{
     PlaybackState, SharedStr,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 struct DemoTrack {
@@ -141,18 +141,14 @@ struct DemoClock {
     started_at: Option<Instant>,
 }
 
-/// Offline Demo Mode playback engine with wall-clock progression and bespoke SVG artwork.
+/// Offline Demo Mode playback engine with wall-clock progression and lazy-encoded SVG artwork.
 pub struct DemoPlayer {
     clock: Mutex<DemoClock>,
-    artworks: Vec<SharedStr>,
+    artworks: [OnceLock<SharedStr>; DEMO_TRACK_COUNT],
 }
 
 impl DemoPlayer {
     pub fn new() -> Self {
-        let artworks = DEMO_TRACKS
-            .iter()
-            .map(|t| SharedStr::from(render_svg_data_uri(t)))
-            .collect();
         Self {
             clock: Mutex::new(DemoClock {
                 track_index: 0,
@@ -160,7 +156,7 @@ impl DemoPlayer {
                 base_position_ms: 0,
                 started_at: Some(Instant::now()),
             }),
-            artworks,
+            artworks: Default::default(),
         }
     }
 
@@ -309,6 +305,9 @@ impl DemoPlayer {
 
     fn build_state_at(&self, clock: &DemoClock, position_ms: u64) -> PlaybackState {
         let track = &DEMO_TRACKS[clock.track_index];
+        let artwork = self.artworks[clock.track_index]
+            .get_or_init(|| SharedStr::from(render_svg_data_uri(track)))
+            .clone();
         PlaybackState {
             source: PlaybackSource::Demo,
             is_playing: clock.is_playing,
@@ -325,7 +324,7 @@ impl DemoPlayer {
             position_ms,
             sample_age_ms: 0,
             artwork_url: None,
-            artwork_base64: Some(self.artworks[clock.track_index].clone()),
+            artwork_base64: Some(artwork),
             timestamp_unix_ms: unix_timestamp_ms(),
             source_app: Some("VERSE Demo".to_string()),
             status_message: Some(
