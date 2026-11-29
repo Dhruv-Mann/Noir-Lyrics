@@ -24,6 +24,8 @@ struct TimelineTracker {
     ignored_stale_timestamp: Option<i64>,
     track_started_at: Instant,
     startup_calibration_active: bool,
+    startup_zero_reanchored: bool,
+    startup_lag_streak: u8,
     observed_at: Instant,
     was_playing: bool,
     regression_streak: u8,
@@ -31,7 +33,7 @@ struct TimelineTracker {
 }
 
 /// Resolves GSMTC timeline position and returns `(resolved_pos_ms, resolved_status, timeline_authoritative)`:
-/// 1. On track transition / new-song start, rejects stale `LastUpdatedTime` deltas (`> 600ms`) so songs never jump ahead.
+/// 1. On track transition / new-song start, rejects stale `LastUpdatedTime` deltas (`== prev_ts` or `> 1800ms`) so songs never jump ahead.
 /// 2. Calibrates cleanly during the first 5 seconds when fresh timeline snapshots arrive, then locks in monotonically.
 /// 3. Honors `Buffering` (`Changing`) and Pause/Resume without letting stale pre-pause `LastUpdatedTime` spike ahead.
 #[cfg(any(target_os = "windows", test))]
@@ -46,7 +48,7 @@ fn resolve_timeline_position(
     now: Instant,
 ) -> (u64, PlaybackPlayState, bool) {
     const STARTUP_CALIBRATION_MS: u64 = 5_000;
-    const STARTUP_MAX_FRESH_DELTA_MS: u64 = 600;
+    const STARTUP_MAX_FRESH_DELTA_MS: u64 = 1_800;
     const STARTUP_QUANTIZED_JITTER_MS: u64 = 350;
 
     let clamp_end = |pos: u64| if end_ms > 0 { pos.min(end_ms) } else { pos };
@@ -61,6 +63,7 @@ fn resolve_timeline_position(
             .map_or(raw_pos_ms <= STARTUP_CALIBRATION_MS, |p| {
                 p.startup_calibration_active
             });
+        let startup_zero_reanchored = same_track_prev.is_some_and(|p| p.startup_zero_reanchored);
         let ignored_stale_timestamp = same_track_prev
             .and_then(|p| p.ignored_stale_timestamp)
             .filter(|&stale| Some(stale) == last_updated_100ns);
@@ -96,6 +99,8 @@ fn resolve_timeline_position(
             ignored_stale_timestamp,
             track_started_at,
             startup_calibration_active,
+            startup_zero_reanchored,
+            startup_lag_streak: 0,
             observed_at: now,
             was_playing: false,
             regression_streak: 0,
@@ -104,16 +109,20 @@ fn resolve_timeline_position(
         return (pos, raw_status, state_changed);
     }
 
+    let prev_last_updated_100ns = tracker.as_ref().and_then(|p| p.last_updated_100ns);
     let mut next_streak = 0u8;
     let mut next_pending_backward: Option<PendingBackwardSeek> = None;
     let mut authoritative = false;
     let next_track_started_at: Instant;
     let next_startup_active: bool;
+    let mut next_zero_reanchored = false;
+    let mut next_lag_streak = 0u8;
     let mut next_ignored_stale: Option<i64> = None;
 
     let pos = match tracker.as_ref() {
         Some(prev) if prev.track_id == track_id => {
             next_track_started_at = prev.track_started_at;
+            next_zero_reanchored = prev.startup_zero_reanchored;
             let elapsed_since_obs = now.saturating_duration_since(prev.observed_at).as_millis() as u64;
             let prev_est = if prev.was_playing {
                 prev.last_pos_ms.saturating_add(elapsed_since_obs)
@@ -180,26 +189,55 @@ fn resolve_timeline_position(
                         cal_pos
                     } else if winrt_snapshot_changed {
                         if cal_pos > prev_est {
-                            if cal_pos > prev_est.saturating_add(150) {
+                            if cal_pos > prev_est.saturating_add(50) {
                                 authoritative = true;
                             }
+                            cal_pos
+                        } else if cal_pos == prev_est {
                             cal_pos
                         } else {
                             let diff = prev_est.saturating_sub(cal_pos);
                             let position_updated = raw_pos_ms != prev.raw_pos_ms;
-                            // Inside the 5s startup window: calibrate backward if player reported an updated
-                            // position (>= 350ms diff) or broke out of an extended >= 1.8s 0ms buffer stall,
-                            // while ignoring routine quantized SMTC lag & 1s 0ms startup heartbeats.
-                            if (position_updated && diff >= STARTUP_QUANTIZED_JITTER_MS)
-                                || (!position_updated && diff >= 1800)
-                            {
+                            if !position_updated {
+                                if raw_pos_ms == 0 {
+                                    if (!prev.startup_zero_reanchored && (120..850).contains(&diff))
+                                        || diff >= 1800
+                                    {
+                                        if (120..850).contains(&diff) {
+                                            next_zero_reanchored = true;
+                                        }
+                                        authoritative = true;
+                                        cal_pos
+                                    } else {
+                                        prev_est.max(prev.last_pos_ms)
+                                    }
+                                } else if diff >= 120 {
+                                    authoritative = true;
+                                    cal_pos
+                                } else {
+                                    prev_est.max(prev.last_pos_ms)
+                                }
+                            } else if diff >= STARTUP_QUANTIZED_JITTER_MS {
                                 authoritative = true;
                                 cal_pos
+                            } else if raw_pos_ms > 0
+                                && raw_pos_ms % 1000 != 0
+                                && (100..STARTUP_QUANTIZED_JITTER_MS).contains(&diff)
+                            {
+                                let streak = prev.startup_lag_streak.saturating_add(1);
+                                if streak >= 2 {
+                                    authoritative = true;
+                                    cal_pos
+                                } else {
+                                    next_lag_streak = streak;
+                                    prev_est.max(prev.last_pos_ms)
+                                }
                             } else {
                                 prev_est.max(prev.last_pos_ms)
                             }
                         }
                     } else {
+                        next_lag_streak = prev.startup_lag_streak;
                         prev_est.max(prev.last_pos_ms)
                     }
                 }
@@ -286,12 +324,15 @@ fn resolve_timeline_position(
 
             if had_prev_track || raw_pos_ms <= STARTUP_CALIBRATION_MS {
                 next_startup_active = true;
-                if let Some(d) = safe_delta.filter(|&d| d <= STARTUP_MAX_FRESH_DELTA_MS) {
+                let same_as_prev_ts = last_updated_100ns.is_some()
+                    && last_updated_100ns == prev_last_updated_100ns;
+                let stale_delta = safe_delta.is_some_and(|d| d > STARTUP_MAX_FRESH_DELTA_MS);
+                if same_as_prev_ts || stale_delta {
+                    next_ignored_stale = last_updated_100ns;
+                    raw_pos_ms
+                } else if let Some(d) = safe_delta {
                     raw_pos_ms.saturating_add(d)
                 } else {
-                    if safe_delta.is_some_and(|d| d > STARTUP_MAX_FRESH_DELTA_MS) {
-                        next_ignored_stale = last_updated_100ns;
-                    }
                     raw_pos_ms
                 }
             } else {
@@ -319,6 +360,8 @@ fn resolve_timeline_position(
         ignored_stale_timestamp: next_ignored_stale,
         track_started_at: next_track_started_at,
         startup_calibration_active: next_startup_active,
+        startup_zero_reanchored: next_zero_reanchored,
+        startup_lag_streak: next_lag_streak,
         observed_at: now,
         was_playing: true,
         regression_streak: next_streak,
@@ -622,17 +665,18 @@ mod imp {
             title.to_ascii_lowercase(),
             artist.to_ascii_lowercase()
         );
-        let timeline_sampled_at = Instant::now();
-        let (duration_ms, position_ms, playback_status, timeline_authoritative) =
-            read_timeline(session, &track_id, raw_playback_status);
-        let is_playing = playback_status == PlaybackPlayState::Playing;
-
+        // Fetch/cache thumbnail BEFORE sampling timeline so GetTimelineProperties() and unix_timestamp_ms()
+        // reflect the freshest instant with near-zero sample_age_ms even on new-track cover fetches.
         let artwork_base64 = read_cached_or_fresh_thumbnail(
             &title,
             &artist,
             album.as_deref().unwrap_or(""),
             &props,
         );
+        let timeline_sampled_at = Instant::now();
+        let (duration_ms, position_ms, playback_status, timeline_authoritative) =
+            read_timeline(session, &track_id, raw_playback_status);
+        let is_playing = playback_status == PlaybackPlayState::Playing;
         let sample_age_ms = timeline_sampled_at.elapsed().as_millis() as u64;
 
         Ok(Some(PlaybackState {
@@ -1286,30 +1330,31 @@ mod tests {
         );
         assert_eq!(p0, 0);
 
-        // Quantized SMTC updates 300ms late (200ms at +500ms, 700ms at +1000ms) -> never snap backwards!
-        let (p1, _, _) = resolve_timeline_position(
+        // Quantized integer-second SMTC updates 300ms late (1000ms at +1300ms, 2000ms at +2300ms) -> never snap backwards!
+        let (p1, _, auth1) = resolve_timeline_position(
             &mut tracker,
             "track-fresh",
             PlaybackPlayState::Playing,
-            200,
+            1_000,
             200_000,
             Some(0),
             Some(2000),
-            t0 + Duration::from_millis(500),
+            t0 + Duration::from_millis(1_300),
         );
-        assert_eq!(p1, 500);
+        assert_eq!(p1, 1_300);
+        assert!(!auth1);
 
         let (p2, _, auth2) = resolve_timeline_position(
             &mut tracker,
             "track-fresh",
             PlaybackPlayState::Playing,
-            700,
+            2_000,
             200_000,
             Some(0),
             Some(3000),
-            t0 + Duration::from_millis(1000),
+            t0 + Duration::from_millis(2_300),
         );
-        assert_eq!(p2, 1000);
+        assert_eq!(p2, 2_300);
         assert!(!auth2);
     }
 
@@ -1512,5 +1557,129 @@ mod tests {
         );
         assert_eq!(p2, 6_800);
         assert!(!auth2);
+    }
+
+    #[test]
+    fn sub_second_two_tick_startup_lag_calibrates_while_single_tick_stays_monotonic() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        let (p0, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-subsec",
+            PlaybackPlayState::Playing,
+            0,
+            200_000,
+            Some(0),
+            Some(1_000),
+            t0,
+        );
+        assert_eq!(p0, 0);
+
+        // Tick 1: sub-second raw_pos=250ms at t=500ms (-250ms offset) -> holds monotonic on streak 1.
+        let (p1, _, auth1) = resolve_timeline_position(
+            &mut tracker,
+            "track-subsec",
+            PlaybackPlayState::Playing,
+            250,
+            200_000,
+            Some(0),
+            Some(2_000),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(p1, 500);
+        assert!(!auth1);
+
+        // Tick 2: consistent sub-second raw_pos=750ms at t=1000ms (-250ms offset) -> calibrates authoritatively!
+        let (p2, _, auth2) = resolve_timeline_position(
+            &mut tracker,
+            "track-subsec",
+            PlaybackPlayState::Playing,
+            750,
+            200_000,
+            Some(0),
+            Some(3_000),
+            t0 + Duration::from_millis(1_000),
+        );
+        assert_eq!(p2, 750);
+        assert!(auth2);
+    }
+
+    #[test]
+    fn single_400ms_zero_pos_audio_open_reanchors_within_5s_without_breaking_1s_heartbeat() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        let (p0, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-zero-reanchor",
+            PlaybackPlayState::Playing,
+            0,
+            200_000,
+            Some(0),
+            Some(1_000),
+            t0,
+        );
+        assert_eq!(p0, 0);
+
+        // Audio stream opens 400ms after MediaPropertiesChanged and emits fresh LastUpdatedTime at raw=0.
+        let (p1, _, auth1) = resolve_timeline_position(
+            &mut tracker,
+            "track-zero-reanchor",
+            PlaybackPlayState::Playing,
+            0,
+            200_000,
+            Some(0),
+            Some(2_000),
+            t0 + Duration::from_millis(400),
+        );
+        assert_eq!(p1, 0);
+        assert!(auth1);
+
+        // A second 400ms raw=0 heartbeat must NOT re-anchor again; advances monotonically.
+        let (p2, _, auth2) = resolve_timeline_position(
+            &mut tracker,
+            "track-zero-reanchor",
+            PlaybackPlayState::Playing,
+            0,
+            200_000,
+            Some(0),
+            Some(3_000),
+            t0 + Duration::from_millis(800),
+        );
+        assert_eq!(p2, 400);
+        assert!(!auth2);
+    }
+
+    #[test]
+    fn valid_900ms_initial_delta_with_fresh_timestamp_is_honored_on_track_transition() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        let (p_prev, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Playing,
+            180_000,
+            185_000,
+            Some(0),
+            Some(10_000),
+            t0,
+        );
+        assert_eq!(p_prev, 180_000);
+
+        // Next track arrives with a fresh LastUpdatedTime (20_000 != 10_000) and 900ms elapsed since start.
+        let (p_next, _, auth_next) = resolve_timeline_position(
+            &mut tracker,
+            "track-b",
+            PlaybackPlayState::Playing,
+            0,
+            210_000,
+            Some(900),
+            Some(20_000),
+            t0 + Duration::from_millis(1_000),
+        );
+        assert_eq!(p_next, 900);
+        assert!(auth_next);
     }
 }

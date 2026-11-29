@@ -281,7 +281,7 @@ export function useVerseSession(): VerseSession {
 
       const nowPerf = performance.now();
       const rttMs = reqStartPerf !== undefined ? Math.max(0, nowPerf - reqStartPerf) : 0;
-      const sampleAgeMs = Math.min(250, next.sampleAgeMs ?? 0);
+      const sampleAgeMs = Math.min(1500, next.sampleAgeMs ?? 0);
       // Cancel IPC queueing/resize/background-throttle delay using Rust's exact kernel timestamp
       const rawIpcLag = next.timestampUnixMs > 0 ? Date.now() - next.timestampUnixMs : 0;
       const ipcAgeMs =
@@ -528,9 +528,14 @@ export function useVerseSession(): VerseSession {
 
       outageGlitchRef.current = null;
 
-      // During the first 5s startup window, let player calibration converge cleanly when off by >450ms
-      // (ignores sub-450ms jitter to prevent micro-stutter, and prevents locking ahead after track change).
-      if (inStartupWindow && !next.timelineAuthoritative && Math.abs(delta) > 450) {
+      // During the first 5s startup window, converge cleanly when non-zero player position drifts >150ms
+      // (while holding un-updated 0ms heartbeats unless >450ms off, preventing startup lock-ahead).
+      const startupDriftThreshold = next.positionMs > 0 ? 150 : 450;
+      if (
+        inStartupWindow &&
+        !next.timelineAuthoritative &&
+        Math.abs(delta) > startupDriftThreshold
+      ) {
         pendingBackwardSeekRef.current = null;
         backwardRegressionStreakRef.current = 0;
         playbackClockRef.current = {
@@ -636,7 +641,7 @@ export function useVerseSession(): VerseSession {
       }
 
       const forwardDelta = targetForwardPos - predictedNow;
-      if (forwardDelta > 220) {
+      if (forwardDelta > 120) {
         const snapped = Math.max(predictedNow, targetForwardPos);
         playbackClockRef.current = {
           ...clock,
@@ -647,8 +652,8 @@ export function useVerseSession(): VerseSession {
         };
         setPositionMs(snapped);
         updateHealthyPlayAnchor(snapped);
-      } else if (forwardDelta > 30) {
-        const nudged = predictedNow + forwardDelta * 0.45;
+      } else if (forwardDelta > 25) {
+        const nudged = predictedNow + forwardDelta * 0.65;
         playbackClockRef.current = {
           ...clock,
           basePosMs: nudged,
