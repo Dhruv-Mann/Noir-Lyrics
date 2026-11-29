@@ -1,4 +1,5 @@
 import {
+  Camera,
   Check,
   Maximize2,
   Moon,
@@ -14,11 +15,12 @@ import {
 import { useEffect, useRef } from "react";
 import { VISUAL_MODES } from "../lib/modes";
 import { isTauriRuntime } from "../lib/tauri";
-import type { ResolvedTheme, VisualMode } from "../types/verse";
+import type { CameraAngle, ResolvedTheme, VisualMode } from "../types/verse";
 
 interface DesktopContextMenuProps {
   position: { x: number; y: number } | null;
   visualMode: VisualMode;
+  cameraAngle: CameraAngle;
   theme: ResolvedTheme;
   isDemo: boolean;
   isPlaying: boolean;
@@ -27,6 +29,7 @@ interface DesktopContextMenuProps {
   isFullscreen: boolean;
   onClose: () => void;
   onSelectMode: (mode: VisualMode) => void;
+  onToggleCameraAngle: () => void;
   onToggleTheme: () => void;
   onToggleDemoPlay: () => void;
   onDemoPrev: () => void;
@@ -40,6 +43,7 @@ interface DesktopContextMenuProps {
 export function DesktopContextMenu({
   position,
   visualMode,
+  cameraAngle,
   theme,
   isDemo,
   isPlaying,
@@ -48,6 +52,7 @@ export function DesktopContextMenu({
   isFullscreen,
   onClose,
   onSelectMode,
+  onToggleCameraAngle,
   onToggleTheme,
   onToggleDemoPlay,
   onDemoPrev,
@@ -215,6 +220,24 @@ export function DesktopContextMenu({
       )}
 
       <div className={dividerClass} />
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          onToggleCameraAngle();
+          onClose();
+        }}
+        className={itemClass}
+      >
+        <span className="flex items-center gap-2">
+          <Camera className="h-3.5 w-3.5 opacity-75" />
+          <span>
+            Switch to {cameraAngle === "closeup" ? "Wide Orbit" : "Close-Up"} Camera
+          </span>
+        </span>
+        <kbd className="font-time text-[10px] opacity-55">C</kbd>
+      </button>
 
       <button
         type="button"

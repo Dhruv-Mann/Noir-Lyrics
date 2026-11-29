@@ -6,6 +6,8 @@ export type PreferSource = "auto" | "demo" | "system" | "spotify" | "apple_music
 
 export type VisualMode = "neural";
 
+export type CameraAngle = "closeup" | "orbital";
+
 export type CinematicIntensity = "low" | "medium" | "insane";
 
 export type ThemeMode = "system" | "dark" | "light";
@@ -96,6 +98,7 @@ export interface LyricsCandidate {
 
 export interface AppSettings {
   visualMode: VisualMode;
+  cameraAngle: CameraAngle;
   theme: ThemeMode;
   animationIntensity: number;
   cinematicIntensity: CinematicIntensity;

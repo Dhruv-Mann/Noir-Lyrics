@@ -18,7 +18,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { Camera } from "lucide-react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
@@ -2229,12 +2228,12 @@ export default function NeuralConstellationMode({
   reducedMotion = false,
 }: NeuralConstellationModeProps) {
   const [webglReady] = useState<boolean>(() => detectWebGLSupport());
-  const [cameraAngle, setCameraAngle] = useState<NeuralCameraAngle>("closeup");
+  const cameraAngle: NeuralCameraAngle = settings.cameraAngle ?? "closeup";
   const effectiveReducedMotion = reducedMotion || settings.reducedMotion;
   // Pause 3D render loop when window hidden, reduced-motion, or playback paused (near-zero idle compute)
   const shouldAnimate = isVisible && !effectiveReducedMotion && playback.isPlaying;
 
-  const trackSeed = `${playback.trackId}::${playback.title}::${playback.artist}`;
+  const trackSeed = `${playback.title.trim().toLowerCase()}::${playback.artist.trim().toLowerCase()}`;
   const nodes = useMemo(
     () => buildNeuralGraph(lyrics, trackSeed),
     [lyrics, trackSeed]
@@ -2323,26 +2322,6 @@ export default function NeuralConstellationMode({
             pausedKey={shouldAnimate ? "live" : `${Math.round(positionMs)}`}
           />
         </Canvas>
-
-        {/* Camera Angle Toggle (Close-Up vs Wide Orbit) */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            setCameraAngle((prev) => (prev === "closeup" ? "orbital" : "closeup"));
-          }}
-          aria-pressed={cameraAngle === "orbital"}
-          aria-label={`Switch camera angle (current: ${
-            cameraAngle === "closeup" ? "Close-Up" : "Wide Orbit"
-          })`}
-          title={`Camera: ${
-            cameraAngle === "closeup" ? "Close-Up Focus" : "Wide Orbit"
-          } (click to switch)`}
-          className="absolute top-14 right-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/55 px-3 py-1.5 text-[11px] font-medium tracking-wider text-purple-100/85 backdrop-blur-md transition hover:border-purple-400/40 hover:bg-purple-950/45 hover:text-white active:scale-95"
-        >
-          <Camera className="h-3.5 w-3.5 text-purple-300" />
-          <span>{cameraAngle === "closeup" ? "Close-Up" : "Wide Orbit"}</span>
-        </button>
       </div>
     </WebGLErrorBoundary>
   );

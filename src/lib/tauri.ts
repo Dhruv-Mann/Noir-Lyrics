@@ -4,6 +4,7 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { normalizeVisualMode } from "./modes";
 import type {
   AppSettings,
+  CameraAngle,
   CinematicIntensity,
   DemoControlAction,
   LyricLine,
@@ -19,6 +20,7 @@ import type {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   visualMode: "neural",
+  cameraAngle: "closeup",
   theme: "dark",
   animationIntensity: 1.0,
   cinematicIntensity: "medium",
@@ -619,6 +621,7 @@ export async function applyLyricsCandidate(params: {
 const STUDIO_FX_KEY = "verse.studio.fx.v1";
 
 interface StudioFxPrefs {
+  cameraAngle: CameraAngle;
   cinematicIntensity: CinematicIntensity;
   particleIntensity: number;
   visualEffectsEnabled: boolean;
@@ -679,6 +682,7 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     visualMode: normalizeVisualMode(settings.visualMode),
   };
   saveStudioFxPrefs({
+    cameraAngle: normalized.cameraAngle,
     cinematicIntensity: normalized.cinematicIntensity,
     particleIntensity: normalized.particleIntensity,
     visualEffectsEnabled: normalized.visualEffectsEnabled,
@@ -699,6 +703,7 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     ...normalized,
     ...saved,
     visualMode: normalizeVisualMode(saved.visualMode),
+    cameraAngle: normalized.cameraAngle,
     cinematicIntensity: normalized.cinematicIntensity,
     particleIntensity: normalized.particleIntensity,
     visualEffectsEnabled: normalized.visualEffectsEnabled,

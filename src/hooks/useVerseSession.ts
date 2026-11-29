@@ -78,6 +78,7 @@ export interface VerseSession {
   updateSettings: (patch: Partial<AppSettings>) => void;
   adjustLyricOffset: (deltaMs: number) => void;
   setVisualMode: (mode: VisualMode) => void;
+  toggleCameraAngle: () => void;
   toggleTheme: () => void;
   toggleAlwaysOnTop: () => void;
   toggleFullscreen: () => void;
@@ -156,6 +157,24 @@ export function useVerseSession(): VerseSession {
   const loadedTrackKeyRef = useRef<string>("");
   const backwardRegressionStreakRef = useRef<number>(0);
   const blockedRegressionsTotalRef = useRef<number>(0);
+  const recoveredGlitchesRef = useRef<number>(0);
+  const lastHealthyPlayRef = useRef<{
+    songMetaKey: string;
+    audioPosMs: number;
+    wallPerfMs: number;
+  } | null>(null);
+  const outageGlitchRef = useRef<{
+    songMetaKey: string;
+    startedPerfMs: number;
+    audioPosMs: number;
+    wasTransientStatus: boolean;
+    pausedPolls: number;
+  } | null>(null);
+  const pendingBackwardSeekRef = useRef<{
+    targetPosMs: number;
+    firstSeenPerfMs: number;
+    polls: number;
+  } | null>(null);
   const lyricsSeqRef = useRef<number>(0);
   const idleTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
@@ -255,7 +274,7 @@ export function useVerseSession(): VerseSession {
       setPlayback(next);
       const nowPerf = performance.now();
       const rttMs = reqStartPerf !== undefined ? Math.max(0, nowPerf - reqStartPerf) : 0;
-      const sampleAgeMs = Math.min(50, next.sampleAgeMs ?? 0);
+      const sampleAgeMs = Math.min(250, next.sampleAgeMs ?? 0);
       // Spotify already compensates HTTP RTT/2 in Rust; local IPC splits local COM/IPC latency
       const anchorPerf =
         reqStartPerf !== undefined && next.source !== "spotify" && next.source !== "demo"
@@ -290,12 +309,24 @@ export function useVerseSession(): VerseSession {
           sampleAgeMs,
           driftMs: Math.round(delta),
           blockedRegressions: blockedRegressionsTotalRef.current,
+          recoveredGlitches: recoveredGlitchesRef.current,
           clockPosMs: Math.round(predictedNow),
           reportedPosMs: next.positionMs,
         };
       }
 
+      const updateHealthyPlayAnchor = (posMs: number) => {
+        if (hasTrack && nextIsPlaying && nextSongMeta) {
+          lastHealthyPlayRef.current = {
+            songMetaKey: nextSongMeta,
+            audioPosMs: posMs,
+            wallPerfMs: anchorPerf,
+          };
+        }
+      };
+
       // Explicit state transitions (new song, forced control action, pause, resume, buffering)
+      // Note: trackId flips on the exact same song (e.g. Spotify <-> GSMTC) do NOT trigger a reset!
       const stateTransition =
         forceSnap ||
         (trackChanged && !sameSong) ||
@@ -304,8 +335,96 @@ export function useVerseSession(): VerseSession {
 
       if (stateTransition) {
         backwardRegressionStreakRef.current = 0;
+        pendingBackwardSeekRef.current = null;
+
+        // Track transient non-playing blips on external sources so we can fast-forward lost wall-clock time.
+        if (
+          !forceSnap &&
+          next.source !== "demo" &&
+          !nextIsPlaying &&
+          lastHealthyPlayRef.current &&
+          (!hasTrack || nextSongMeta === lastHealthyPlayRef.current.songMetaKey)
+        ) {
+          const healthy = lastHealthyPlayRef.current;
+          const prevOutage = outageGlitchRef.current;
+          outageGlitchRef.current = prevOutage && prevOutage.songMetaKey === healthy.songMetaKey
+            ? {
+                ...prevOutage,
+                wasTransientStatus:
+                  prevOutage.wasTransientStatus || nextStatus === "buffering" || nextStatus === "idle",
+                pausedPolls: prevOutage.pausedPolls + (nextStatus === "paused" ? 1 : 0),
+              }
+            : {
+                songMetaKey: healthy.songMetaKey,
+                startedPerfMs: healthy.wallPerfMs,
+                audioPosMs: healthy.audioPosMs,
+                wasTransientStatus: nextStatus === "buffering" || nextStatus === "idle",
+                pausedPolls: nextStatus === "paused" ? 1 : 0,
+              };
+
+          // Prevent mid-song 0ms buffering blips from snapping visuals back to word #0.
+          const safeHoldPos =
+            sameSong && predictedNow > 2500 && next.positionMs < 500
+              ? predictedNow
+              : sameSong && next.positionMs < clock.basePosMs
+              ? clock.basePosMs
+              : next.positionMs;
+
+          playbackClockRef.current = {
+            basePosMs: safeHoldPos,
+            anchorPerfMs: anchorPerf,
+            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+            isPlaying: false,
+            status: nextStatus,
+            songMetaKey: sameSong ? nextSongMeta : clock.songMetaKey,
+            seq: clock.seq + 1,
+          };
+          setPositionMs(safeHoldPos);
+          return;
+        }
+
+        // Resuming playback on the same song after a transient glitch/outage: fast-forward lost wall-clock duration!
+        let resolvedPos = next.positionMs;
+        const outage = outageGlitchRef.current;
+        const healthy = lastHealthyPlayRef.current;
+        if (
+          !forceSnap &&
+          next.source !== "demo" &&
+          nextIsPlaying &&
+          hasTrack &&
+          healthy &&
+          healthy.songMetaKey === nextSongMeta
+        ) {
+          const glitchWallElapsed = anchorPerf - healthy.wallPerfMs;
+          const isShortTransientGlitch =
+            glitchWallElapsed > 0 &&
+            glitchWallElapsed < 2500 &&
+            ((outage &&
+              outage.songMetaKey === nextSongMeta &&
+              (outage.wasTransientStatus || outage.pausedPolls <= 1)) ||
+              !sameSong);
+
+          // Also detect when player moved forward during a brief pause blip (audio never stopped).
+          const audioKeptAdvancing = next.positionMs > healthy.audioPosMs + 120;
+          if (isShortTransientGlitch || (glitchWallElapsed < 3500 && audioKeptAdvancing)) {
+            const wallExpected = Math.min(
+              next.durationMs || Number.MAX_SAFE_INTEGER,
+              healthy.audioPosMs + glitchWallElapsed
+            );
+            if (wallExpected > resolvedPos + 40) {
+              const catchupMs = Math.round(wallExpected - resolvedPos);
+              resolvedPos = wallExpected;
+              recoveredGlitchesRef.current += 1;
+              console.info(
+                `[VERSE][SYNC] Caught up +${catchupMs}ms after transient glitch (reported=${next.positionMs}ms -> caughtUp=${Math.round(resolvedPos)}ms)`
+              );
+            }
+          }
+        }
+        outageGlitchRef.current = null;
+
         playbackClockRef.current = {
-          basePosMs: next.positionMs,
+          basePosMs: resolvedPos,
           anchorPerfMs: anchorPerf,
           durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
           isPlaying: nextIsPlaying,
@@ -313,13 +432,21 @@ export function useVerseSession(): VerseSession {
           songMetaKey: nextSongMeta,
           seq: clock.seq + 1,
         };
-        setPositionMs(next.positionMs);
+        setPositionMs(resolvedPos);
+        updateHealthyPlayAnchor(resolvedPos);
         return;
       }
 
       if (!nextIsPlaying) {
-        // While paused or buffering, reflect explicit scrubs directly.
-        if (absDrift > 50) {
+        // While paused or buffering, reflect explicit scrubs directly (unless mid-track 0ms blip).
+        if (
+          outageGlitchRef.current &&
+          nextStatus === "paused" &&
+          outageGlitchRef.current.songMetaKey === nextSongMeta
+        ) {
+          outageGlitchRef.current.pausedPolls += 1;
+        }
+        if (absDrift > 50 && !(predictedNow > 2500 && next.positionMs < 500)) {
           playbackClockRef.current = {
             ...clock,
             basePosMs: next.positionMs,
@@ -332,50 +459,111 @@ export function useVerseSession(): VerseSession {
         return;
       }
 
+      outageGlitchRef.current = null;
+
       // Continuous forward playback on the same song: enforce strict monotonicity!
       if (delta < -90) {
         if (Math.abs(delta) >= 2200) {
-          // Genuine backward seek / song restart (>= 2.2s drop)
-          console.info(
-            `[VERSE][SYNC] Explicit backward seek: ${Math.round(predictedNow)}ms -> ${next.positionMs}ms`
+          // Demo source scrubs/restarts apply immediately; external sessions require 2 consecutive polls
+          // so a 1-poll zero/stale glitch NEVER restarts the animation or causes lasting delay.
+          let confirmSeek = next.source === "demo";
+          let firstSeen = anchorPerf;
+
+          if (!confirmSeek) {
+            const prevPending = pendingBackwardSeekRef.current;
+            if (prevPending && Math.abs(prevPending.targetPosMs - next.positionMs) <= 1500) {
+              firstSeen = prevPending.firstSeenPerfMs;
+              const nextPolls = prevPending.polls + 1;
+              if (nextPolls >= 2) {
+                confirmSeek = true;
+              } else {
+                pendingBackwardSeekRef.current = {
+                  targetPosMs: next.positionMs,
+                  firstSeenPerfMs: firstSeen,
+                  polls: nextPolls,
+                };
+              }
+            } else {
+              pendingBackwardSeekRef.current = {
+                targetPosMs: next.positionMs,
+                firstSeenPerfMs: anchorPerf,
+                polls: 1,
+              };
+            }
+          }
+
+          if (confirmSeek) {
+            const catchupSincePoll1 = Math.max(0, anchorPerf - firstSeen);
+            const adjustedPos = next.positionMs + catchupSincePoll1;
+            console.info(
+              `[VERSE][SYNC] Confirmed backward seek: ${Math.round(predictedNow)}ms -> ${Math.round(adjustedPos)}ms (+${Math.round(catchupSincePoll1)}ms)`
+            );
+            backwardRegressionStreakRef.current = 0;
+            pendingBackwardSeekRef.current = null;
+            playbackClockRef.current = {
+              ...clock,
+              basePosMs: adjustedPos,
+              anchorPerfMs: anchorPerf,
+              durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+              seq: clock.seq + 1,
+            };
+            setPositionMs(adjustedPos);
+            updateHealthyPlayAnchor(adjustedPos);
+            return;
+          }
+
+          // Poll 1 of large drop: keep running uninterrupted & record regression.
+          blockedRegressionsTotalRef.current += 1;
+          recoveredGlitchesRef.current += 1;
+          console.warn(
+            `[VERSE][SYNC] Ignored 1-poll backward reset glitch (${Math.round(delta)}ms, holding ${Math.round(predictedNow)}ms)`
           );
-          backwardRegressionStreakRef.current = 0;
-          playbackClockRef.current = {
-            ...clock,
-            basePosMs: next.positionMs,
-            anchorPerfMs: anchorPerf,
-            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
-            seq: clock.seq + 1,
-          };
-          setPositionMs(next.positionMs);
+          updateHealthyPlayAnchor(predictedNow);
           return;
         }
 
-        // Unexplained sub-2.2s backward timestamp glitch (e.g. ~0.5s GSMTC quantization / startup pulse):
-        // Block backward jump and log for diagnostics.
+        // Unexplained sub-2.2s backward timestamp glitch: block backward jump and keep wall-clock anchor.
+        pendingBackwardSeekRef.current = null;
         backwardRegressionStreakRef.current += 1;
         blockedRegressionsTotalRef.current += 1;
         console.warn(
           `[VERSE][SYNC] Blocked backward jump (${Math.round(delta)}ms, streak=${backwardRegressionStreakRef.current}, predicted=${Math.round(predictedNow)}ms, reported=${next.positionMs}ms)`
         );
+        updateHealthyPlayAnchor(predictedNow);
         return;
       }
 
+      pendingBackwardSeekRef.current = null;
       backwardRegressionStreakRef.current = 0;
 
-      if (absDrift > 220) {
-        // Large forward jump (forward seek) -> snap monotonically forward.
+      // Wall-clock fast-forward guard: if a transient freeze dropped clock behind lastHealthy wall time,
+      // catch up monotonically alongside any forward jump from the player.
+      let targetForwardPos = next.positionMs;
+      const healthy = lastHealthyPlayRef.current;
+      if (healthy && healthy.songMetaKey === nextSongMeta && next.source !== "demo") {
+        const wallExpected = Math.min(
+          next.durationMs || Number.MAX_SAFE_INTEGER,
+          healthy.audioPosMs + Math.max(0, anchorPerf - healthy.wallPerfMs)
+        );
+        if (wallExpected > predictedNow + 180 && targetForwardPos < wallExpected) {
+          targetForwardPos = wallExpected;
+        }
+      }
+
+      const forwardDelta = targetForwardPos - predictedNow;
+      if (forwardDelta > 220) {
+        const snapped = Math.max(predictedNow, targetForwardPos);
         playbackClockRef.current = {
           ...clock,
-          basePosMs: Math.max(predictedNow, next.positionMs),
+          basePosMs: snapped,
           anchorPerfMs: anchorPerf,
           durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
           seq: clock.seq + 1,
         };
-        setPositionMs(playbackClockRef.current.basePosMs);
-      } else if (delta > 30) {
-        // Smooth monotonic forward PLL catch-up (never jumps backwards)
-        const nudged = predictedNow + delta * 0.35;
+        setPositionMs(snapped);
+        updateHealthyPlayAnchor(snapped);
+      } else if (forwardDelta > 30) {
+        const nudged = predictedNow + forwardDelta * 0.45;
         playbackClockRef.current = {
           ...clock,
           basePosMs: nudged,
@@ -383,6 +571,9 @@ export function useVerseSession(): VerseSession {
           durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
           seq: clock.seq + 1,
         };
+        updateHealthyPlayAnchor(nudged);
+      } else {
+        updateHealthyPlayAnchor(predictedNow);
       }
     },
     []
@@ -645,6 +836,12 @@ export function useVerseSession(): VerseSession {
     [updateSettings]
   );
 
+  const toggleCameraAngle = useCallback(() => {
+    const nextAngle =
+      settingsRef.current.cameraAngle === "orbital" ? "closeup" : "orbital";
+    updateSettings({ cameraAngle: nextAngle });
+  }, [updateSettings]);
+
   const toggleTheme = useCallback(() => {
     const nextTheme: ThemeMode = resolvedThemeRef.current === "dark" ? "light" : "dark";
     updateSettings({ theme: nextTheme });
@@ -807,6 +1004,10 @@ export function useVerseSession(): VerseSession {
         case "L":
           toggleTheme();
           break;
+        case "c":
+        case "C":
+          toggleCameraAngle();
+          break;
         case "-":
         case "_":
           if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -847,6 +1048,7 @@ export function useVerseSession(): VerseSession {
     setVisualMode,
     settingsOpen,
     toggleAlwaysOnTop,
+    toggleCameraAngle,
     toggleCompactMode,
     toggleFullscreen,
     toggleTheme,
@@ -881,6 +1083,7 @@ export function useVerseSession(): VerseSession {
       updateSettings,
       adjustLyricOffset,
       setVisualMode,
+      toggleCameraAngle,
       toggleTheme,
       toggleAlwaysOnTop,
       toggleFullscreen,
@@ -915,6 +1118,7 @@ export function useVerseSession(): VerseSession {
       updateSettings,
       adjustLyricOffset,
       setVisualMode,
+      toggleCameraAngle,
       toggleTheme,
       toggleAlwaysOnTop,
       toggleFullscreen,

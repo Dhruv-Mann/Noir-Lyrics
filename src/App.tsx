@@ -65,6 +65,7 @@ export function App() {
     updateSettings,
     adjustLyricOffset,
     setVisualMode,
+    toggleCameraAngle,
     toggleTheme,
     toggleAlwaysOnTop,
     toggleFullscreen,
@@ -420,6 +421,7 @@ export function App() {
       <DesktopContextMenu
         position={contextMenuPos}
         visualMode={settings.visualMode}
+        cameraAngle={settings.cameraAngle}
         theme={resolvedTheme}
         isDemo={playback.source === "demo"}
         isPlaying={playback.isPlaying}
@@ -428,6 +430,7 @@ export function App() {
         isFullscreen={isFullscreen}
         onClose={() => setContextMenuPos(null)}
         onSelectMode={setVisualMode}
+        onToggleCameraAngle={toggleCameraAngle}
         onToggleTheme={toggleTheme}
         onToggleDemoPlay={() => void demoControl("toggle")}
         onDemoPrev={() => void demoControl("prev")}

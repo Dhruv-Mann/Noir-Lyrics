@@ -17,6 +17,7 @@ import { VISUAL_MODES } from "../lib/modes";
 import { isIdlePlayback } from "../lib/tauri";
 import type {
   AppSettings,
+  CameraAngle,
   CinematicIntensity,
   PlaybackState,
   PlatformCapabilities,
@@ -50,6 +51,7 @@ const SOURCE_OPTIONS: { id: PreferSource; label: string; hint: string }[] = [
 
 const SHORTCUTS = [
   { keys: "1", action: "Neural Constellation" },
+  { keys: "C", action: "Switch Camera Angle (Close-Up / Orbit)" },
   { keys: "- / +", action: "Nudge Lyric Sync (-0.1s / +0.1s)" },
   { keys: "Space", action: "Play / Pause (Demo Mode)" },
   { keys: "N / P or ← / →", action: "Next / Previous Demo Track" },
@@ -280,6 +282,39 @@ export function SettingsDrawer({
                           }`}
                         >
                           {tier.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="mb-2 block text-xs font-semibold uppercase tracking-[0.14em] opacity-75">
+                    Camera Angle
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: "closeup", label: "Close-Up" },
+                        { id: "orbital", label: "Wide Orbit" },
+                      ] as { id: CameraAngle; label: string }[]
+                    ).map((opt) => {
+                      const active = (settings.cameraAngle ?? "closeup") === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onUpdateSettings({ cameraAngle: opt.id })}
+                          className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                            active
+                              ? isLight
+                                ? "border-zinc-900 bg-zinc-900 text-white"
+                                : "border-white/30 bg-white/16 text-white"
+                              : "border-current/10 opacity-70 hover:opacity-100"
+                          }`}
+                        >
+                          {opt.label}
                         </button>
                       );
                     })}
