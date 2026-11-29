@@ -179,6 +179,10 @@ export function useVerseSession(): VerseSession {
     firstSeenPerfMs: number;
     polls: number;
   } | null>(null);
+  const trackStartupRef = useRef<{
+    songMetaKey: string;
+    startedPerfMs: number;
+  } | null>(null);
   const lyricsSeqRef = useRef<number>(0);
   const idleTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
@@ -274,14 +278,7 @@ export function useVerseSession(): VerseSession {
       if (pollSeq !== undefined) {
         lastAppliedSeqRef.current = pollSeq;
       }
-      if (next.syncSeq && next.syncSeq < lastBackendSyncSeqRef.current) {
-        return;
-      }
-      if (next.syncSeq) {
-        lastBackendSyncSeqRef.current = next.syncSeq;
-      }
 
-      setPlayback(next);
       const nowPerf = performance.now();
       const rttMs = reqStartPerf !== undefined ? Math.max(0, nowPerf - reqStartPerf) : 0;
       const sampleAgeMs = Math.min(250, next.sampleAgeMs ?? 0);
@@ -306,6 +303,44 @@ export function useVerseSession(): VerseSession {
         ? next.playbackStatus ?? (next.isPlaying ? "playing" : "paused")
         : "idle";
       const nextIsPlaying = nextStatus === "playing" && next.isPlaying;
+
+      const existingStartup = trackStartupRef.current;
+      const inStartupWindowForSync = Boolean(
+        hasTrack &&
+          nextIsPlaying &&
+          existingStartup &&
+          existingStartup.songMetaKey === nextSongMeta &&
+          anchorPerf - existingStartup.startedPerfMs <= 5000
+      );
+
+      if (next.syncSeq && next.syncSeq < lastBackendSyncSeqRef.current) {
+        const seqLag = lastBackendSyncSeqRef.current - next.syncSeq;
+        // Allow concurrent authoritative startup calibration (up to 2 seqs behind) so a racing poll never drops it
+        const allowStartupAuthoritative =
+          Boolean(next.timelineAuthoritative) && seqLag <= 2 && inStartupWindowForSync;
+        if (!allowStartupAuthoritative) {
+          return;
+        }
+      }
+      if (next.syncSeq && next.syncSeq > lastBackendSyncSeqRef.current) {
+        lastBackendSyncSeqRef.current = next.syncSeq;
+      }
+
+      setPlayback(next);
+
+      if (!hasTrack) {
+        trackStartupRef.current = null;
+      } else if (trackStartupRef.current?.songMetaKey !== nextSongMeta) {
+        trackStartupRef.current = nextIsPlaying
+          ? { songMetaKey: nextSongMeta, startedPerfMs: anchorPerf }
+          : null;
+      }
+      const inStartupWindow = Boolean(
+        hasTrack &&
+          nextIsPlaying &&
+          trackStartupRef.current?.songMetaKey === nextSongMeta &&
+          anchorPerf - trackStartupRef.current.startedPerfMs <= 5000
+      );
 
       const clock = playbackClockRef.current;
       const trackChanged = nextTrackKey !== activeTrackKeyRef.current;
@@ -421,6 +456,7 @@ export function useVerseSession(): VerseSession {
         if (
           !forceSnap &&
           !next.timelineAuthoritative &&
+          !inStartupWindow &&
           nextIsPlaying &&
           hasTrack &&
           healthy &&
@@ -492,7 +528,27 @@ export function useVerseSession(): VerseSession {
 
       outageGlitchRef.current = null;
 
-      // Continuous forward playback on the same song: enforce strict monotonicity!
+      // During the first 5s startup window, let player calibration converge cleanly when off by >450ms
+      // (ignores sub-450ms jitter to prevent micro-stutter, and prevents locking ahead after track change).
+      if (inStartupWindow && !next.timelineAuthoritative && Math.abs(delta) > 450) {
+        pendingBackwardSeekRef.current = null;
+        backwardRegressionStreakRef.current = 0;
+        playbackClockRef.current = {
+          ...clock,
+          basePosMs: next.positionMs,
+          anchorPerfMs: anchorPerf,
+          durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+          seq: clock.seq + 1,
+        };
+        setPositionMs(next.positionMs);
+        updateHealthyPlayAnchor(next.positionMs);
+        console.info(
+          `[VERSE][SYNC] Startup calibration snap (${Math.round(predictedNow)}ms -> ${next.positionMs}ms, delta=${Math.round(delta)}ms)`
+        );
+        return;
+      }
+
+      // Continuous forward playback on the same song (after 5s lock-in): enforce strict monotonicity!
       if (delta < -90) {
         if (Math.abs(delta) >= 2200) {
           // Require 2 consecutive polls before committing a large backward seek so 1-poll glitches
@@ -565,11 +621,11 @@ export function useVerseSession(): VerseSession {
       pendingBackwardSeekRef.current = null;
       backwardRegressionStreakRef.current = 0;
 
-      // Wall-clock fast-forward guard: if a transient freeze dropped clock behind lastHealthy wall time,
-      // catch up monotonically alongside any forward jump from the player.
+      // Wall-clock fast-forward guard (disabled during first 5s startup calibration window):
+      // if a transient freeze dropped clock behind lastHealthy wall time, catch up monotonically.
       let targetForwardPos = next.positionMs;
       const healthy = lastHealthyPlayRef.current;
-      if (healthy && healthy.songMetaKey === nextSongMeta) {
+      if (!inStartupWindow && healthy && healthy.songMetaKey === nextSongMeta) {
         const wallExpected = Math.min(
           next.durationMs || Number.MAX_SAFE_INTEGER,
           healthy.audioPosMs + Math.max(0, anchorPerf - healthy.wallPerfMs)
