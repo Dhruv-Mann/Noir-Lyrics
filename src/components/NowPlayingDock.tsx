@@ -16,6 +16,8 @@ interface NowPlayingDockProps {
   isIdle: boolean;
   compactMode: boolean;
   settingsOpen: boolean;
+  lyricOffsetMs?: number;
+  onAdjustLyricOffset?: (deltaMs: number) => void;
   onOpenSettings?: () => void;
   onOpenLyricsSearch?: () => void;
   onDemoControl: (action: DemoControlAction, valueMs?: number) => void;
@@ -107,6 +109,8 @@ export function NowPlayingDock({
   isIdle,
   compactMode,
   settingsOpen,
+  lyricOffsetMs = 0,
+  onAdjustLyricOffset,
   onOpenSettings,
   onOpenLyricsSearch,
   onDemoControl,
@@ -155,7 +159,7 @@ export function NowPlayingDock({
       }`}
     >
       <div
-        className={`flex w-full max-w-lg items-center gap-3 rounded-2xl border px-3.5 py-2.5 shadow-xl backdrop-blur-xl transition-colors ${
+        className={`flex w-full max-w-xl items-center gap-3 rounded-2xl border px-3.5 py-2.5 shadow-xl backdrop-blur-xl transition-colors ${
           isLight
             ? "border-black/[0.08] bg-[#faf8f3]/80 text-zinc-900 shadow-black/10"
             : "border-white/[0.08] bg-[#0a0b10]/72 text-zinc-100 shadow-black/60"
@@ -189,6 +193,44 @@ export function NowPlayingDock({
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5">
+              {!compactMode && onAdjustLyricOffset && (
+                <div
+                  className={`mr-1 flex items-center gap-0.5 rounded-full border px-1 py-0.5 ${
+                    isLight
+                      ? "border-black/10 bg-black/[0.04] text-zinc-700"
+                      : "border-white/10 bg-white/[0.05] text-zinc-300"
+                  }`}
+                  title="Lyric timing offset (- / + keys)"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onAdjustLyricOffset(-100)}
+                    aria-label="Delay lyrics by 100ms"
+                    title="Delay lyrics (-0.1s)"
+                    className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
+                      isLight ? "hover:bg-black/10" : "hover:bg-white/12"
+                    }`}
+                  >
+                    -
+                  </button>
+                  <span className="font-time min-w-[2.8rem] text-center text-[10px] opacity-80">
+                    {(lyricOffsetMs ?? 0) > 0 ? "+" : ""}
+                    {((lyricOffsetMs ?? 0) / 1000).toFixed(1)}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onAdjustLyricOffset(100)}
+                    aria-label="Advance lyrics by 100ms"
+                    title="Advance lyrics (+0.1s)"
+                    className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
+                      isLight ? "hover:bg-black/10" : "hover:bg-white/12"
+                    }`}
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+
               {onOpenSettings && (
                 <button
                   type="button"

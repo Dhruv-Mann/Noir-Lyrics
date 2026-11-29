@@ -63,6 +63,7 @@ export function App() {
     osReducedMotion,
     effectiveReducedMotion,
     updateSettings,
+    adjustLyricOffset,
     setVisualMode,
     toggleTheme,
     toggleAlwaysOnTop,
@@ -401,6 +402,8 @@ export function App() {
         isIdle={isIdle}
         compactMode={settings.compactMode}
         settingsOpen={settingsOpen}
+        lyricOffsetMs={settings.lyricOffsetMs}
+        onAdjustLyricOffset={adjustLyricOffset}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenLyricsSearch={() => setLyricsSearchOpen(true)}
         onDemoControl={(action, valueMs) => void demoControl(action, valueMs)}
