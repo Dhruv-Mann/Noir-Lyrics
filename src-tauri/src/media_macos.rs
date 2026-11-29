@@ -97,8 +97,8 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
         timestamp_unix_ms: unix_timestamp_ms(),
         source_app,
         status_message: Some(status_msg),
-        demo_track_index: None,
-        demo_track_count: crate::demo::DEMO_TRACK_COUNT,
+        sync_seq: 0,
+        timeline_authoritative: false,
     })
 }
 

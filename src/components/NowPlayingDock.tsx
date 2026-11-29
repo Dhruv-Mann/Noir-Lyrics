@@ -1,9 +1,8 @@
-import { AudioLines, Pause, Play, Search, SkipBack, SkipForward, Sparkles } from "lucide-react";
-import { useRef, useState } from "react";
+import { AudioLines, Search } from "lucide-react";
+import { useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
 import { isIdlePlayback } from "../lib/tauri";
 import type {
-  DemoControlAction,
   PlaybackSource,
   PlaybackState,
   ResolvedTheme,
@@ -20,7 +19,6 @@ interface NowPlayingDockProps {
   onAdjustLyricOffset?: (deltaMs: number) => void;
   onOpenSettings?: () => void;
   onOpenLyricsSearch?: () => void;
-  onDemoControl: (action: DemoControlAction, valueMs?: number) => void;
 }
 
 function SourceIcon({
@@ -72,17 +70,8 @@ function SourceIcon({
     );
   }
 
-  if (source === "systemMedia") {
-    return (
-      <AudioLines
-        aria-hidden="true"
-        className={`h-3.5 w-3.5 ${isLight ? "text-zinc-600" : "text-zinc-400"}`}
-      />
-    );
-  }
-
   return (
-    <Sparkles
+    <AudioLines
       aria-hidden="true"
       className={`h-3.5 w-3.5 ${isLight ? "text-zinc-600" : "text-zinc-400"}`}
     />
@@ -95,10 +84,8 @@ function getSourceTitle(source: PlaybackSource): string {
       return "Spotify — Playback Settings (S)";
     case "appleMusic":
       return "Apple Music — Playback Settings (S)";
-    case "systemMedia":
-      return "System Media — Playback Settings (S)";
     default:
-      return "Demo Mode — Playback Settings (S)";
+      return "System Media — Playback Settings (S)";
   }
 }
 
@@ -113,26 +100,16 @@ export function NowPlayingDock({
   onAdjustLyricOffset,
   onOpenSettings,
   onOpenLyricsSearch,
-  onDemoControl,
 }: NowPlayingDockProps) {
   const [hovered, setHovered] = useState(false);
-  const barRef = useRef<HTMLDivElement | null>(null);
 
   if (isIdlePlayback(playback)) return null;
 
   const isLight = theme === "light";
-  const isDemo = playback.source === "demo";
   const durationMs = Math.max(1000, playback.durationMs || 180000);
   const progressPct = Math.max(0, Math.min(100, (positionMs / durationMs) * 100));
 
   const shouldFade = isIdle && playback.isPlaying && !settingsOpen && !hovered;
-
-  const handleSeekClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isDemo || !barRef.current) return;
-    const rect = barRef.current.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    onDemoControl("seek", Math.round(ratio * durationMs));
-  };
 
   const iconBtn = `rounded-full p-1.5 transition-colors ${
     isLight
@@ -234,46 +211,6 @@ export function NowPlayingDock({
                   <Search className="h-3.5 w-3.5" />
                 </button>
               )}
-
-              {isDemo && (
-                <div className="ml-0.5 flex items-center gap-0.5 border-l border-current/10 pl-1">
-                  <button
-                    type="button"
-                    onClick={() => onDemoControl("prev")}
-                    title="Previous Demo Track (P / Left)"
-                    aria-label="Previous demo track"
-                    className={iconBtn}
-                  >
-                    <SkipBack className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDemoControl("toggle")}
-                    title={playback.isPlaying ? "Pause Demo (Space)" : "Play Demo (Space)"}
-                    aria-label={playback.isPlaying ? "Pause demo" : "Play demo"}
-                    className={`rounded-full p-1.5 transition-colors ${
-                      isLight
-                        ? "text-zinc-900 hover:bg-black/10"
-                        : "text-white hover:bg-white/12"
-                    }`}
-                  >
-                    {playback.isPlaying ? (
-                      <Pause className="h-3.5 w-3.5 fill-current" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDemoControl("next")}
-                    title="Next Demo Track (N / Right)"
-                    aria-label="Next demo track"
-                    className={iconBtn}
-                  >
-                    <SkipForward className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
             </div>
           </div>
 
@@ -287,16 +224,9 @@ export function NowPlayingDock({
             </span>
 
             <div
-              ref={barRef}
-              role={isDemo ? "slider" : undefined}
-              aria-label={isDemo ? "Demo playback position" : undefined}
-              aria-valuemin={isDemo ? 0 : undefined}
-              aria-valuemax={isDemo ? durationMs : undefined}
-              aria-valuenow={isDemo ? Math.round(positionMs) : undefined}
-              onClick={handleSeekClick}
-              className={`relative h-[3px] flex-1 overflow-hidden rounded-full transition-[height] ${
-                isDemo ? "cursor-pointer hover:h-1" : "cursor-default"
-              } ${isLight ? "bg-black/12" : "bg-white/15"}`}
+              className={`relative h-[3px] flex-1 overflow-hidden rounded-full cursor-default ${
+                isLight ? "bg-black/12" : "bg-white/15"
+              }`}
             >
               <div
                 className={`h-full rounded-full transition-[width] duration-150 ${

@@ -46,15 +46,12 @@ const SOURCE_OPTIONS: { id: PreferSource; label: string; hint: string }[] = [
   { id: "apple_music", label: "Apple Music", hint: "Win / macOS Music / Linux Cider" },
   { id: "system", label: "System Media", hint: "Windows / macOS / Linux MPRIS" },
   { id: "spotify", label: "Spotify Account", hint: "Cross-device PKCE OAuth" },
-  { id: "demo", label: "Demo Mode", hint: "Offline Showcase" },
 ];
 
 const SHORTCUTS = [
   { keys: "1", action: "Neural Constellation" },
   { keys: "C", action: "Switch Camera Angle (Close-Up / Orbit)" },
   { keys: "- / +", action: "Nudge Lyric Sync (-0.1s / +0.1s)" },
-  { keys: "Space", action: "Play / Pause (Demo Mode)" },
-  { keys: "N / P or ← / →", action: "Next / Previous Demo Track" },
   { keys: "F or F11", action: "Toggle Fullscreen" },
   { keys: "T", action: "Toggle Always on Top" },
   { keys: "M", action: "Toggle Compact Floating Mode" },

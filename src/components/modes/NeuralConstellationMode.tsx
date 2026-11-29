@@ -385,8 +385,8 @@ function computeNodeRetentionAlpha(
   const ageSinceStart = positionMs - node.timeMs;
   if (ageSinceStart < 0) return 0;
 
-  // Immediate crisp vocal onset (>= 78% right on word timestamp, 100% within 40ms)
-  const birthFade = Math.min(1, 0.78 + (ageSinceStart / 40) * 0.22);
+  // Immediate crisp vocal onset (>= 88% right on word timestamp, 100% within 30ms)
+  const birthFade = Math.min(1, 0.88 + (ageSinceStart / 30) * 0.12);
   const ageSinceEnd = Math.max(0, positionMs - node.endMs);
   const fadeStart = RETENTION_MS - FADE_SPAN_MS;
   let timeFade = 1;
@@ -706,14 +706,14 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
       safeDt
     );
 
-    const birthT = Math.min(1, ageMs / 75);
+    const birthT = Math.min(1, ageMs / 55);
     const c1 = 1.45;
     const c3 = c1 + 1;
     const birthEase =
       birthT >= 1
         ? 1
         : 1 + c3 * Math.pow(birthT - 1, 3) + c1 * Math.pow(birthT - 1, 2);
-    const birthScale = motionScale > 0.001 ? THREE.MathUtils.lerp(0.90, 1, birthEase) : 1;
+    const birthScale = motionScale > 0.001 ? THREE.MathUtils.lerp(0.94, 1, birthEase) : 1;
 
     const latestIdx = Math.max(node.index, activeIdxRef.current);
     const rank = Math.max(0, latestIdx - node.index);
@@ -1782,21 +1782,21 @@ function NeuralCameraRig({
         desiredTarget.copy(activePos);
       }
 
-      // Distance-adaptive intelligent camera choreography on word transition
+      // Snappy distance-adaptive choreography so camera centers on the newly sung word without lag
       if (activeNode.index !== lastNodeIdxRef.current) {
         if (lastNodeIdxRef.current >= 0 && initializedRef.current) {
           const jumpDist = prevNodePos.distanceTo(activePos);
           if (jumpDist < 2.6) {
-            targetDampRef.current = 6.5;
-            camDampRef.current = 5.4;
+            targetDampRef.current = 16.0;
+            camDampRef.current = 13.0;
           } else if (jumpDist < 5.0) {
-            targetDampRef.current = 5.2;
-            camDampRef.current = 4.4;
-            arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.45 * motionScale);
+            targetDampRef.current = 13.5;
+            camDampRef.current = 10.5;
+            arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.16 * motionScale);
           } else {
-            targetDampRef.current = 5.8;
-            camDampRef.current = 4.6;
-            arcPullbackRef.current = Math.max(arcPullbackRef.current, 1.35 * motionScale);
+            targetDampRef.current = 12.0;
+            camDampRef.current = 9.5;
+            arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.42 * motionScale);
           }
         }
         prevNodePos.copy(activePos);

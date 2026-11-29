@@ -20,16 +20,17 @@ struct TimelineTracker {
     track_id: String,
     raw_pos_ms: u64,
     last_pos_ms: u64,
+    last_updated_100ns: Option<i64>,
     observed_at: Instant,
     was_playing: bool,
-    was_buffering: bool,
-    buffering_since: Option<Instant>,
     regression_streak: u8,
     pending_backward: Option<PendingBackwardSeek>,
 }
 
-/// Resolves monotonic GSMTC timeline position and suppresses transient `Changing`/zero-position glitches.
-/// Genuine backward seeks require 2 consecutive polls before taking effect so 1-poll resets never trigger.
+/// Resolves GSMTC timeline position and returns `(resolved_pos_ms, resolved_status, timeline_authoritative)`:
+/// 1. Honors `Buffering` (`Changing`) cleanly without advancing ahead of stalled audio or jumping to 0.
+/// 2. Preserves exact position across Pause/Resume without letting stale pre-pause `LastUpdatedTime` spike ahead.
+/// 3. Ignores routine quantized SMTC lag at track start unless `LastUpdatedTime` proves a real non-zero seek or 2-poll restart.
 #[cfg(any(target_os = "windows", test))]
 fn resolve_timeline_position(
     tracker: &mut Option<TimelineTracker>,
@@ -38,41 +39,47 @@ fn resolve_timeline_position(
     raw_pos_ms: u64,
     end_ms: u64,
     winrt_delta_ms: Option<u64>,
+    last_updated_100ns: Option<i64>,
     now: Instant,
-) -> (u64, PlaybackPlayState) {
+) -> (u64, PlaybackPlayState, bool) {
     let clamp_end = |pos: u64| if end_ms > 0 { pos.min(end_ms) } else { pos };
-    let winrt_pos = winrt_delta_ms
-        .filter(|&d| d < 3_600_000)
-        .map(|d| raw_pos_ms.saturating_add(d));
+    let safe_delta = winrt_delta_ms.filter(|&d| d < 3_600_000);
+    let winrt_pos = safe_delta.map(|d| raw_pos_ms.saturating_add(d));
+    let raw_candidate = winrt_pos.unwrap_or(raw_pos_ms);
 
-    // Brief GSMTC `Changing` (< 1200ms) while playing same track is usually a buffer/codec blip:
-    // bridge wall-clock continuity seamlessly instead of emitting a Buffering status bounce.
-    let mut effective_status = raw_status;
-    let mut active_buffering_since = None;
-
-    if raw_status == PlaybackPlayState::Buffering {
-        if let Some(prev) = tracker.as_ref().filter(|p| p.track_id == track_id) {
-            if prev.was_playing || prev.was_buffering {
-                let since = prev.buffering_since.unwrap_or(now);
-                if now.saturating_duration_since(since).as_millis() < 1200 && prev.was_playing {
-                    effective_status = PlaybackPlayState::Playing;
-                    active_buffering_since = Some(since);
+    if raw_status != PlaybackPlayState::Playing {
+        let state_changed = tracker
+            .as_ref()
+            .is_none_or(|p| p.track_id != track_id || p.was_playing);
+        let pause_est = tracker
+            .as_ref()
+            .filter(|p| p.track_id == track_id)
+            .map(|prev| {
+                if raw_status == PlaybackPlayState::Paused && prev.was_playing {
+                    let elapsed = now.saturating_duration_since(prev.observed_at).as_millis() as u64;
+                    prev.last_pos_ms.saturating_add(elapsed)
                 } else {
-                    active_buffering_since = Some(since);
+                    prev.last_pos_ms
                 }
-            }
-        }
-    }
+            })
+            .unwrap_or(raw_pos_ms);
 
-    if effective_status != PlaybackPlayState::Playing {
-        // When buffering or pausing, preserve monotonic position if raw_pos_ms transiently snaps to 0 mid-track.
         let preserved = match tracker.as_ref() {
+            // Mid-track transient 0ms dip while buffering/pausing -> hold previous position.
             Some(prev)
                 if prev.track_id == track_id
-                    && prev.last_pos_ms > 2000
+                    && pause_est > 1500
                     && raw_pos_ms < 500 =>
             {
-                prev.last_pos_ms
+                pause_est
+            }
+            // Normal pause/buffer: don't snap backwards to an older quantized raw_pos_ms (< 2.5s behind).
+            Some(prev)
+                if prev.track_id == track_id
+                    && pause_est > raw_pos_ms
+                    && pause_est.saturating_sub(raw_pos_ms) < 2500 =>
+            {
+                pause_est
             }
             _ => clamp_end(raw_pos_ms),
         };
@@ -81,18 +88,18 @@ fn resolve_timeline_position(
             track_id: track_id.to_string(),
             raw_pos_ms,
             last_pos_ms: pos,
+            last_updated_100ns,
             observed_at: now,
             was_playing: false,
-            was_buffering: effective_status == PlaybackPlayState::Buffering,
-            buffering_since: active_buffering_since,
             regression_streak: 0,
             pending_backward: None,
         });
-        return (pos, effective_status);
+        return (pos, raw_status, state_changed);
     }
 
     let mut next_streak = 0u8;
     let mut next_pending_backward: Option<PendingBackwardSeek> = None;
+    let mut authoritative = false;
 
     let pos = match tracker.as_ref() {
         Some(prev) if prev.track_id == track_id => {
@@ -103,24 +110,38 @@ fn resolve_timeline_position(
                 prev.last_pos_ms
             };
 
-            let candidate = winrt_pos.unwrap_or_else(|| {
-                if prev.was_playing {
-                    prev_est.max(raw_pos_ms)
-                } else {
-                    raw_pos_ms
-                }
-            });
+            let winrt_timestamp_changed = match (last_updated_100ns, prev.last_updated_100ns) {
+                (Some(a), Some(b)) => a != b,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let winrt_snapshot_changed = winrt_timestamp_changed || raw_pos_ms != prev.raw_pos_ms;
 
             if !prev.was_playing {
-                // Resuming from Buffering/Paused: recover lost glitch time on brief buffering,
-                // and never drop backward behind prev.last_pos_ms on transient glitches.
-                if prev.was_buffering && elapsed_since_obs < 2500 {
-                    candidate.max(prev.last_pos_ms.saturating_add(elapsed_since_obs))
+                // Resuming from Pause/Buffering: NEVER add stale LastUpdatedTime delta from before the pause!
+                authoritative = true;
+                let fresh_resume_pos = if winrt_timestamp_changed && safe_delta.is_some_and(|d| d < 2000) {
+                    winrt_pos.unwrap_or(raw_pos_ms)
                 } else {
-                    candidate.max(prev.last_pos_ms)
+                    raw_pos_ms
+                };
+                if prev.last_pos_ms > 1500 && fresh_resume_pos < 500 {
+                    prev.last_pos_ms
+                } else if fresh_resume_pos.abs_diff(prev.last_pos_ms) > 2500 {
+                    // Explicit scrub while paused -> adopt new resumed position.
+                    fresh_resume_pos
+                } else {
+                    fresh_resume_pos.max(prev.last_pos_ms)
                 }
             } else {
-                // Check for a genuine backward seek / restart (debounced across 2 polls).
+                let candidate = winrt_pos.unwrap_or_else(|| prev_est.max(raw_pos_ms));
+
+                // Non-zero backward jump accompanied by a fresh WinRT TimelinePropertiesChanged snapshot
+                // is an explicit player scrub -> snap immediately without artificial delay.
+                let is_fresh_nonzero_scrub = winrt_snapshot_changed
+                    && raw_pos_ms > 500
+                    && raw_pos_ms.saturating_add(1500) < prev.raw_pos_ms;
+
                 let is_backward_jump = raw_pos_ms.saturating_add(1800) < prev.raw_pos_ms
                     || (prev.last_pos_ms > 4500
                         && candidate.saturating_add(2400) < prev_est
@@ -128,7 +149,14 @@ fn resolve_timeline_position(
 
                 let is_real_forward_seek = raw_pos_ms > prev_est.saturating_add(1200);
 
-                if is_backward_jump {
+                if is_fresh_nonzero_scrub {
+                    eprintln!(
+                        "[VERSE][SYNC][media_windows] Immediate non-zero scrub on '{track_id}': {prev_est}ms -> {candidate}ms (raw {}ms -> {raw_pos_ms}ms)",
+                        prev.raw_pos_ms
+                    );
+                    authoritative = true;
+                    candidate
+                } else if is_backward_jump {
                     let (first_seen, polls) = match prev.pending_backward.as_ref() {
                         Some(pb) if pb.raw_pos_ms.abs_diff(raw_pos_ms) <= 1500 => {
                             (pb.first_seen, pb.polls.saturating_add(1))
@@ -143,6 +171,7 @@ fn resolve_timeline_position(
                             "[VERSE][SYNC][media_windows] Confirmed backward seek on '{track_id}': {prev_est}ms -> {adjusted}ms (raw {}ms -> {raw_pos_ms}ms, catchup=+{catchup_ms}ms)",
                             prev.raw_pos_ms
                         );
+                        authoritative = true;
                         adjusted
                     } else {
                         next_pending_backward = Some(PendingBackwardSeek {
@@ -153,33 +182,33 @@ fn resolve_timeline_position(
                         prev_est.max(prev.last_pos_ms)
                     }
                 } else if is_real_forward_seek {
+                    authoritative = true;
                     candidate
                 } else if candidate < prev_est {
+                    // Never pull an actively playing track backwards due to quantized/lagged SMTC updates.
                     let regression_ms = prev_est.saturating_sub(candidate);
                     next_streak = prev.regression_streak.saturating_add(1);
-                    if regression_ms >= 120 {
+                    if regression_ms >= 150 && next_streak <= 2 {
                         eprintln!(
-                            "[VERSE][SYNC][media_windows] Blocked backward regression on '{track_id}': -{regression_ms}ms (prev_est={prev_est}ms, candidate={candidate}ms, raw={raw_pos_ms}ms, streak={next_streak})"
+                            "[VERSE][SYNC][media_windows] Ignored quantized SMTC lag on '{track_id}': -{regression_ms}ms (prev_est={prev_est}ms, candidate={candidate}ms, raw={raw_pos_ms}ms)"
                         );
                     }
-                    // Keep advancing gently instead of hard-freezing (which previously triggered -2.2s frontend snaps).
-                    if next_streak >= 4 && prev_est > 4500 {
-                        let rate_num = if regression_ms > 1500 { 75 } else { 90 };
-                        prev.last_pos_ms
-                            .saturating_add((elapsed_since_obs * rate_num) / 100)
-                    } else {
-                        prev_est.max(prev.last_pos_ms)
-                    }
+                    prev_est.max(prev.last_pos_ms)
                 } else {
+                    if winrt_snapshot_changed && candidate > prev_est.saturating_add(220) {
+                        authoritative = true;
+                    }
                     candidate
                 }
             }
         }
-        _ => winrt_pos.unwrap_or(raw_pos_ms),
+        _ => {
+            authoritative = true;
+            raw_candidate
+        }
     };
 
     let clamped = clamp_end(pos);
-    // Keep last raw_pos_ms sticky if a 1-poll backward glitch is pending confirmation.
     let stored_raw = if next_pending_backward.is_some() {
         tracker.as_ref().map_or(raw_pos_ms, |p| p.raw_pos_ms)
     } else {
@@ -190,14 +219,13 @@ fn resolve_timeline_position(
         track_id: track_id.to_string(),
         raw_pos_ms: stored_raw,
         last_pos_ms: clamped,
+        last_updated_100ns,
         observed_at: now,
         was_playing: true,
-        was_buffering: false,
-        buffering_since: active_buffering_since,
         regression_streak: next_streak,
         pending_backward: next_pending_backward,
     });
-    (clamped, PlaybackPlayState::Playing)
+    (clamped, PlaybackPlayState::Playing, authoritative)
 }
 
 #[cfg(target_os = "windows")]
@@ -205,13 +233,19 @@ mod imp {
     use super::{is_apple_music_app_id, resolve_timeline_position, TimelineTracker};
     use crate::models::{unix_timestamp_ms, PlaybackPlayState, PlaybackSource, PlaybackState, SharedStr};
     use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-    use std::sync::Mutex;
-    use std::time::Instant;
+    use std::sync::{mpsc, Mutex};
+    use std::time::{Duration, Instant};
+    use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
     use windows::Media::Control::{
+        CurrentSessionChangedEventArgs,
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionMediaProperties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+        MediaPropertiesChangedEventArgs,
+        PlaybackInfoChangedEventArgs,
+        SessionsChangedEventArgs,
+        TimelinePropertiesChangedEventArgs,
     };
     use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
@@ -490,7 +524,7 @@ mod imp {
             artist.to_ascii_lowercase()
         );
         let timeline_sampled_at = Instant::now();
-        let (duration_ms, position_ms, playback_status) =
+        let (duration_ms, position_ms, playback_status, timeline_authoritative) =
             read_timeline(session, &track_id, raw_playback_status);
         let is_playing = playback_status == PlaybackPlayState::Playing;
 
@@ -518,8 +552,8 @@ mod imp {
             timestamp_unix_ms: unix_timestamp_ms(),
             source_app,
             status_message,
-            demo_track_index: None,
-            demo_track_count: crate::demo::DEMO_TRACK_COUNT,
+            sync_seq: 0,
+            timeline_authoritative,
         }))
     }
 
@@ -527,9 +561,9 @@ mod imp {
         session: &GlobalSystemMediaTransportControlsSession,
         track_id: &str,
         raw_status: PlaybackPlayState,
-    ) -> (u64, u64, PlaybackPlayState) {
+    ) -> (u64, u64, PlaybackPlayState, bool) {
         let Ok(timeline) = session.GetTimelineProperties() else {
-            return (0, 0, raw_status);
+            return (0, 0, raw_status, false);
         };
 
         let end_ms = timeline
@@ -541,15 +575,18 @@ mod imp {
             .map(|t| (t.Duration / 10_000).max(0) as u64)
             .unwrap_or(0);
 
-        let winrt_delta_ms = timeline.LastUpdatedTime().ok().and_then(|last_updated| {
-            if last_updated.UniversalTime <= 0 {
-                return None;
-            }
+        let last_updated_100ns = timeline
+            .LastUpdatedTime()
+            .ok()
+            .map(|t| t.UniversalTime)
+            .filter(|&u| u > 0);
+
+        let winrt_delta_ms = last_updated_100ns.and_then(|universal_time| {
             let now_100ns = (unix_timestamp_ms() as i64)
                 .saturating_mul(10_000)
                 .saturating_add(WINDOWS_TO_UNIX_EPOCH_100NS);
-            if now_100ns > last_updated.UniversalTime {
-                let delta_ms = ((now_100ns - last_updated.UniversalTime) / 10_000) as u64;
+            if now_100ns > universal_time {
+                let delta_ms = ((now_100ns - universal_time) / 10_000) as u64;
                 if delta_ms < 3_600_000 {
                     return Some(delta_ms);
                 }
@@ -557,7 +594,7 @@ mod imp {
             None
         });
 
-        let (pos_ms, resolved_status) = if let Ok(mut guard) = TIMELINE_TRACKER.lock() {
+        let (pos_ms, resolved_status, authoritative) = if let Ok(mut guard) = TIMELINE_TRACKER.lock() {
             resolve_timeline_position(
                 &mut guard,
                 track_id,
@@ -565,15 +602,167 @@ mod imp {
                 raw_pos_ms,
                 end_ms,
                 winrt_delta_ms,
+                last_updated_100ns,
                 Instant::now(),
             )
         } else {
             let fallback = raw_pos_ms.saturating_add(winrt_delta_ms.unwrap_or(0));
             let pos = if end_ms > 0 { fallback.min(end_ms) } else { fallback };
-            (pos, raw_status)
+            (pos, raw_status, false)
         };
 
-        (end_ms, pos_ms, resolved_status)
+        (end_ms, pos_ms, resolved_status, authoritative)
+    }
+
+    pub fn spawn_media_watcher<F, Q>(should_query_apple_music_only: Q, on_update: F)
+    where
+        Q: Fn() -> Option<bool> + Send + Sync + 'static,
+        F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
+    {
+        let _ = std::thread::Builder::new()
+            .name("verse-gsmtc-watcher".to_string())
+            .spawn(move || {
+                let (tx, rx) = mpsc::sync_channel::<()>(16);
+                let mut manager_opt: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+                let mut attached_session: Option<(
+                    GlobalSystemMediaTransportControlsSession,
+                    EventRegistrationToken,
+                    EventRegistrationToken,
+                    EventRegistrationToken,
+                )> = None;
+
+                let attach_session_handlers = |session: &GlobalSystemMediaTransportControlsSession,
+                                               tx: &mpsc::SyncSender<()>|
+                 -> Option<(
+                    GlobalSystemMediaTransportControlsSession,
+                    EventRegistrationToken,
+                    EventRegistrationToken,
+                    EventRegistrationToken,
+                )> {
+                    let tx_m = tx.clone();
+                    let h_media = TypedEventHandler::<
+                        GlobalSystemMediaTransportControlsSession,
+                        MediaPropertiesChangedEventArgs,
+                    >::new(move |_, _| {
+                        let _ = tx_m.try_send(());
+                        Ok(())
+                    });
+                    let tx_p = tx.clone();
+                    let h_play = TypedEventHandler::<
+                        GlobalSystemMediaTransportControlsSession,
+                        PlaybackInfoChangedEventArgs,
+                    >::new(move |_, _| {
+                        let _ = tx_p.try_send(());
+                        Ok(())
+                    });
+                    let tx_t = tx.clone();
+                    let h_time = TypedEventHandler::<
+                        GlobalSystemMediaTransportControlsSession,
+                        TimelinePropertiesChangedEventArgs,
+                    >::new(move |_, _| {
+                        let _ = tx_t.try_send(());
+                        Ok(())
+                    });
+
+                    let tok_m = session.MediaPropertiesChanged(&h_media).ok()?;
+                    let tok_p = session.PlaybackInfoChanged(&h_play).ok()?;
+                    let tok_t = session.TimelinePropertiesChanged(&h_time).ok()?;
+                    Some((session.clone(), tok_m, tok_p, tok_t))
+                };
+
+                loop {
+                    let Some(apple_only) = should_query_apple_music_only() else {
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    };
+
+                    if manager_opt.is_none() {
+                        if let Ok(mgr) = get_or_init_manager(true) {
+                            let tx_cs = tx.clone();
+                            let h_cs = TypedEventHandler::<
+                                GlobalSystemMediaTransportControlsSessionManager,
+                                CurrentSessionChangedEventArgs,
+                            >::new(move |_, _| {
+                                let _ = tx_cs.try_send(());
+                                Ok(())
+                            });
+                            let tx_ss = tx.clone();
+                            let h_ss = TypedEventHandler::<
+                                GlobalSystemMediaTransportControlsSessionManager,
+                                SessionsChangedEventArgs,
+                            >::new(move |_, _| {
+                                let _ = tx_ss.try_send(());
+                                Ok(())
+                            });
+                            let _ = mgr.CurrentSessionChanged(&h_cs);
+                            let _ = mgr.SessionsChanged(&h_ss);
+                            manager_opt = Some(mgr);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(750));
+                            continue;
+                        }
+                    }
+
+                    if let Some(mgr) = manager_opt.as_ref() {
+                        let selected = if apple_only {
+                            find_apple_music_session(mgr).ok().flatten()
+                        } else {
+                            let current = mgr.GetCurrentSession().ok();
+                            let current_status = current
+                                .as_ref()
+                                .and_then(|s| s.GetPlaybackInfo().ok())
+                                .and_then(|p| p.PlaybackStatus().ok());
+                            if current_status
+                                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                            {
+                                current.map(|s| (s, None, current_status))
+                            } else {
+                                find_any_active_session(mgr, true)
+                                    .ok()
+                                    .flatten()
+                                    .or_else(|| current.map(|s| (s, None, current_status)))
+                            }
+                        };
+
+                        match selected {
+                            Some((session, known_app_id, known_status)) => {
+                                let needs_reattach = attached_session
+                                    .as_ref()
+                                    .is_none_or(|(prev_s, _, _, _)| prev_s != &session);
+                                if needs_reattach {
+                                    if let Some((old_s, tm, tp, tt)) = attached_session.take() {
+                                        let _ = old_s.RemoveMediaPropertiesChanged(tm);
+                                        let _ = old_s.RemovePlaybackInfoChanged(tp);
+                                        let _ = old_s.RemoveTimelinePropertiesChanged(tt);
+                                    }
+                                    attached_session = attach_session_handlers(&session, &tx);
+                                }
+
+                                match read_session_state(&session, known_app_id, known_status) {
+                                    Ok(state) => on_update(state),
+                                    Err(_) => {
+                                        invalidate_manager();
+                                        manager_opt = None;
+                                        attached_session = None;
+                                    }
+                                }
+                            }
+                            None => {
+                                if let Some((old_s, tm, tp, tt)) = attached_session.take() {
+                                    let _ = old_s.RemoveMediaPropertiesChanged(tm);
+                                    let _ = old_s.RemovePlaybackInfoChanged(tp);
+                                    let _ = old_s.RemoveTimelinePropertiesChanged(tt);
+                                }
+                                on_update(None);
+                            }
+                        }
+                    }
+
+                    // Wake immediately (<1ms) on any WinRT session/timeline/playback event, or run a 450ms safety check.
+                    let _ = rx.recv_timeout(Duration::from_millis(450));
+                    while rx.try_recv().is_ok() {}
+                }
+            });
     }
 
     fn read_cached_or_fresh_thumbnail(
@@ -700,6 +889,13 @@ mod imp {
     pub async fn query_media(_apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
         Ok(None)
     }
+
+    pub fn spawn_media_watcher<F, Q>(_should_query_apple_music_only: Q, _on_update: F)
+    where
+        Q: Fn() -> Option<bool> + Send + Sync + 'static,
+        F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
+    {
+    }
 }
 
 /// Queries the active Windows GSMTC media session (tagging Apple Music sessions as `PlaybackSource::AppleMusic`).
@@ -710,6 +906,15 @@ pub async fn get_active_media() -> Result<Option<PlaybackState>, String> {
 /// Queries specifically for an Apple Music Windows GSMTC session.
 pub async fn get_apple_music_media() -> Result<Option<PlaybackState>, String> {
     imp::query_media(true).await
+}
+
+/// Starts the background WinRT GSMTC event watcher on Windows for instant push sync even when minimized.
+pub fn spawn_media_watcher<F, Q>(should_query_apple_music_only: Q, on_update: F)
+where
+    Q: Fn() -> Option<bool> + Send + Sync + 'static,
+    F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
+{
+    imp::spawn_media_watcher(should_query_apple_music_only, on_update);
 }
 
 #[cfg(test)]
@@ -732,93 +937,116 @@ mod tests {
         let mut tracker: Option<TimelineTracker> = None;
 
         // Track begins at 0ms
-        let (p0, st0) = resolve_timeline_position(
+        let (p0, st0, auth0) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             0,
             200_000,
             Some(0),
+            Some(1000),
             t0,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Playing);
+        assert!(auth0);
 
         // 1000ms later, player emits Position=0 + LastUpdatedTime=NOW (winrt_delta=0)
-        let (p1, _) = resolve_timeline_position(
+        let (p1, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             0,
             200_000,
             Some(0),
+            Some(10_001_000),
             t0 + Duration::from_millis(1000),
         );
         assert_eq!(p1, 1000);
     }
 
     #[test]
-    fn single_poll_zero_glitch_is_ignored_while_confirmed_restart_catches_up() {
+    fn single_poll_zero_glitch_is_ignored_while_confirmed_restart_and_nonzero_scrub_snap() {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        let (p0, _) = resolve_timeline_position(
+        let (p0, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             90_000,
             200_000,
             Some(0),
+            Some(1000),
             t0,
         );
         assert_eq!(p0, 90_000);
 
         // Single-poll transient Position=0 glitch must NOT restart the song.
-        let (p1, _) = resolve_timeline_position(
+        let (p1, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             0,
             200_000,
             Some(0),
+            Some(2000),
             t0 + Duration::from_millis(220),
         );
         assert_eq!(p1, 90_220);
 
         // If the next poll bounces back to normal timeline, no restart occurred and zero time was lost.
-        let (p2_recover, _) = resolve_timeline_position(
+        let (p2_recover, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             90_440,
             200_000,
             Some(0),
+            Some(3000),
             t0 + Duration::from_millis(440),
         );
         assert_eq!(p2_recover, 90_440);
 
-        // If instead 2 consecutive polls confirm Position=0, restart cleanly + preserve catchup time.
-        let (p_glitch1, _) = resolve_timeline_position(
+        // Fresh non-zero WinRT scrub (90s -> 40s) snaps immediately as authoritative seek!
+        let (p_scrub, _, scrub_auth) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
-            0,
+            40_000,
             200_000,
             Some(0),
-            t0 + Duration::from_millis(660),
+            Some(4000),
+            t0 + Duration::from_millis(600),
         );
-        assert_eq!(p_glitch1, 90_660);
+        assert_eq!(p_scrub, 40_000);
+        assert!(scrub_auth);
 
-        let (p_confirmed, _) = resolve_timeline_position(
+        // 2 consecutive Position=0 polls confirm restart cleanly + preserve catchup time.
+        let (p_glitch1, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             0,
             200_000,
             Some(0),
-            t0 + Duration::from_millis(880),
+            Some(5000),
+            t0 + Duration::from_millis(800),
+        );
+        assert_eq!(p_glitch1, 40_200);
+
+        let (p_confirmed, _, conf_auth) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Playing,
+            0,
+            200_000,
+            Some(0),
+            Some(6000),
+            t0 + Duration::from_millis(1020),
         );
         assert_eq!(p_confirmed, 220);
+        assert!(conf_auth);
     }
 
     #[test]
@@ -826,42 +1054,164 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        let (p0, _) = resolve_timeline_position(
+        let (p0, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             35_000,
             200_000,
             Some(0),
+            Some(1000),
             t0,
         );
         assert_eq!(p0, 35_000);
 
-        // Transient Changing/Buffering blip reporting raw_pos=0 must stay Playing & advance cleanly.
-        let (p1, st1) = resolve_timeline_position(
+        // Transient Changing/Buffering blip reporting raw_pos=0 must stay in Buffering
+        // and preserve monotonic 35_000ms without restarting to 0 or advancing ahead of buffered audio.
+        let (p1, st1, auth1) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Buffering,
             0,
             200_000,
             Some(0),
-            t0 + Duration::from_millis(300),
+            Some(2000),
+            t0 + Duration::from_millis(800),
         );
-        assert_eq!(st1, PlaybackPlayState::Playing);
-        assert_eq!(p1, 35_300);
+        assert_eq!(st1, PlaybackPlayState::Buffering);
+        assert_eq!(p1, 35_000);
+        assert!(auth1);
 
-        // Resuming Playing even with stale raw_pos must not introduce a delay.
-        let (p2, st2) = resolve_timeline_position(
+        let (p2, st2, auth2) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
-            35_100,
+            35_000,
             200_000,
             Some(0),
-            t0 + Duration::from_millis(600),
+            Some(3000),
+            t0 + Duration::from_millis(900),
         );
         assert_eq!(st2, PlaybackPlayState::Playing);
-        assert!(p2 >= 35_600);
+        assert_eq!(p2, 35_000);
+        assert!(auth2);
+
+        let (p3, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Buffering,
+            0,
+            200_000,
+            Some(0),
+            Some(4000),
+            t0 + Duration::from_millis(1200),
+        );
+        assert_eq!(p3, 35_000);
+
+        let (p4, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Playing,
+            35_600,
+            200_000,
+            Some(0),
+            Some(5000),
+            t0 + Duration::from_millis(1500),
+        );
+        assert_eq!(p4, 35_600);
+    }
+
+    #[test]
+    fn pause_and_resume_with_stale_last_updated_time_never_jumps_ahead_or_behind() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        // Track playing smoothly at 42_000ms (LastUpdatedTime = 1000)
+        let (p0, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-am",
+            PlaybackPlayState::Playing,
+            42_000,
+            200_000,
+            Some(0),
+            Some(1000),
+            t0,
+        );
+        assert_eq!(p0, 42_000);
+
+        // 500ms later user pauses; quantized raw_pos is 42_000 while prev_est reached 42_500 -> hold 42_500!
+        let (p1, st1, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-am",
+            PlaybackPlayState::Paused,
+            42_000,
+            200_000,
+            Some(500),
+            Some(1000),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(st1, PlaybackPlayState::Paused);
+        assert_eq!(p1, 42_500);
+
+        // 20 seconds later user hits Play; PlaybackInfoChanged fires BEFORE TimelinePropertiesChanged,
+        // so LastUpdatedTime is STILL stale from 20_500ms ago (winrt_delta = 20_500ms)!
+        // Must resume right at 42_500ms instead of jumping to 62_500ms and crashing back!
+        let (p2, st2, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-am",
+            PlaybackPlayState::Playing,
+            42_000,
+            200_000,
+            Some(20_500),
+            Some(1000),
+            t0 + Duration::from_millis(20_500),
+        );
+        assert_eq!(st2, PlaybackPlayState::Playing);
+        assert_eq!(p2, 42_500);
+    }
+
+    #[test]
+    fn normal_new_song_with_slightly_lagged_smtc_ticks_stays_in_sync_without_jumping_back() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        let (p0, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-fresh",
+            PlaybackPlayState::Playing,
+            0,
+            200_000,
+            Some(0),
+            Some(1000),
+            t0,
+        );
+        assert_eq!(p0, 0);
+
+        // Quantized SMTC updates 300ms late (200ms at +500ms, 700ms at +1000ms) -> never snap backwards!
+        let (p1, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-fresh",
+            PlaybackPlayState::Playing,
+            200,
+            200_000,
+            Some(0),
+            Some(2000),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(p1, 500);
+
+        let (p2, _, auth2) = resolve_timeline_position(
+            &mut tracker,
+            "track-fresh",
+            PlaybackPlayState::Playing,
+            700,
+            200_000,
+            Some(0),
+            Some(3000),
+            t0 + Duration::from_millis(1000),
+        );
+        assert_eq!(p2, 1000);
+        assert!(!auth2);
     }
 
     #[test]
@@ -869,39 +1219,40 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        let (p0, _) = resolve_timeline_position(
+        let (p0, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             42_000,
             200_000,
             Some(0),
+            Some(1000),
             t0,
         );
         assert_eq!(p0, 42_000);
 
-        // 500ms later WinRT emits quantized raw_pos=42_000, delta=0 (regression of -500ms)
-        let (p1, _) = resolve_timeline_position(
+        let (p1, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
             42_000,
             200_000,
             Some(0),
+            Some(1000),
             t0 + Duration::from_millis(500),
         );
         assert!(p1 >= 42_500, "Must advance monotonically past {p0}, got {p1}");
 
-        // Multiple consecutive stale polls continue gently without freezing or moving backwards
         let mut prev_pos = p1;
         for step in 2..=6 {
-            let (pn, _) = resolve_timeline_position(
+            let (pn, _, _) = resolve_timeline_position(
                 &mut tracker,
                 "track-a",
                 PlaybackPlayState::Playing,
                 42_000,
                 200_000,
                 Some(0),
+                Some(1000),
                 t0 + Duration::from_millis(step * 250),
             );
             assert!(

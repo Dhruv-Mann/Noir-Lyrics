@@ -51,13 +51,12 @@ impl Default for PlaybackPlayState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlaybackSource {
-    Demo,
     SystemMedia,
     Spotify,
     AppleMusic,
 }
 
-/// Current playback snapshot returned by `get_playback_state` and `control_demo_playback`.
+/// Current playback snapshot returned by `get_playback_state`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackState {
@@ -78,8 +77,10 @@ pub struct PlaybackState {
     pub timestamp_unix_ms: u64,
     pub source_app: Option<String>,
     pub status_message: Option<String>,
-    pub demo_track_index: Option<usize>,
-    pub demo_track_count: usize,
+    #[serde(default)]
+    pub sync_seq: u64,
+    #[serde(default)]
+    pub timeline_authoritative: bool,
 }
 
 /// Word-level timing token inside a `LyricLine`.

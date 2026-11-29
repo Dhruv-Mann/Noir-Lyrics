@@ -4,15 +4,14 @@
 **VERSE** is a lightweight desktop visual lyrics companion built on **Tauri 2 (Rust)** + **React 19 / TypeScript / Tailwind CSS v4 / Framer Motion / Three.js (R3F v9)**.
 
 ## Process Split
-- **Rust (`src-tauri/src/`)**: System media detection (Windows GSMTC), Spotify Authorization Code + PKCE OAuth & polling, LRCLIB HTTP client, LRC + enhanced word-level parser, SQLite local cache & settings, Demo Mode clock.
-- **React (`src/`)**: Smooth 60fps local playback interpolation, album-art dynamic color extraction, borderless floating/fullscreen desktop chrome, and 3 visual modes (`CINEMATIC`, `MINIMAL`, `IMMERSIVE`).
+- **Rust (`src-tauri/src/`)**: System media detection (Windows GSMTC, macOS Music/Spotify, Linux MPRIS2), Spotify Authorization Code + PKCE OAuth & polling, multi-provider lyrics engine (LyricsPlus, Karalyr, LRCLIB, NetEase), LRC + enhanced word-level parser, SQLite local cache & settings.
+- **React (`src/`)**: Monotonic 60fps local playback clock & glitch recovery, borderless floating/fullscreen desktop chrome, and the 3D **Neural Constellation** visualizer.
 
 ## Tauri IPC Commands
 | Command | Arguments | Returns | Purpose |
 | :--- | :--- | :--- | :--- |
-| `get_playback_state` | none | `PlaybackState` | Returns active track, source (`Demo`/`SystemMedia`/`Spotify`/`AppleMusic`), position, artwork |
-| `control_demo_playback` | `action`, `valueMs?`, `trackIndex?` | `PlaybackState` | Controls Demo Mode (`toggle`, `play`, `pause`, `seek`, `next`, `prev`, `select`) |
-| `set_playback_source` | `source` (`auto`/`demo`/`system`/`spotify`/`apple_music`) | `PlaybackState` | Switches preferred detection source |
+| `get_playback_state` | none | `PlaybackState` | Returns active track, source (`SystemMedia`/`Spotify`/`AppleMusic`), position, artwork |
+| `set_playback_source` | `source` (`auto`/`system`/`spotify`/`apple_music`) | `PlaybackState` | Switches preferred detection source |
 | `fetch_lyrics` | `title`, `artist`, `album?`, `durationMs?` | `LyricsResult` | Reads SQLite cache or queries LRCLIB `/api/get` + `/api/search` |
 | `get_settings` | none | `AppSettings` | Loads persisted user preferences |
 | `save_settings` | `settings: AppSettings` | `AppSettings` | Persists settings to SQLite |

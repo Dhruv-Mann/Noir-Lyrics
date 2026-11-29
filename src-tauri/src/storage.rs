@@ -89,6 +89,9 @@ impl Storage {
                 let mut settings: AppSettings = serde_json::from_str(&json)
                     .map_err(|e| format!("Failed to parse stored settings: {e}"))?;
                 settings.visual_mode = normalize_visual_mode(&settings.visual_mode);
+                if settings.prefer_source.trim().eq_ignore_ascii_case("demo") {
+                    settings.prefer_source = "auto".to_string();
+                }
                 if settings.spotify_client_id.trim().is_empty() {
                     if let Ok(env_id) = std::env::var("SPOTIFY_CLIENT_ID") {
                         let trimmed = env_id.trim().to_string();

@@ -1,4 +1,3 @@
-use crate::demo;
 use crate::lrc;
 use crate::models::{LyricLine, LyricWord, LyricsCandidate, LyricsResult, LyricsStatus};
 use crate::storage::Storage;
@@ -110,7 +109,7 @@ struct NeteaseLyricBlock {
 // Public Entry Points
 // ---------------------------------------------------------------------------
 
-/// Fetches lyrics across Demo -> SQLite cache -> LyricsPlus + Karalyr + Clean LRCLIB -> NetEase,
+/// Fetches lyrics across SQLite cache -> LyricsPlus + Karalyr + Clean LRCLIB -> NetEase,
 /// ranking Word-Synced > Line-Synced > Plain > Instrumental.
 pub async fn fetch_lyrics(
     http: &Client,
@@ -128,12 +127,7 @@ pub async fn fetch_lyrics(
         return not_found_result(raw_title, raw_artist, "No track title provided");
     }
 
-    // 1. Offline Demo tracks resolve immediately.
-    if let Some(demo_result) = demo::lookup_demo_lyrics(raw_title, raw_artist) {
-        return demo_result;
-    }
-
-    // 2. Check SQLite cache unless user requested fresh multi-provider lookup.
+    // 1. Check SQLite cache unless user requested fresh multi-provider lookup.
     let cache_key = build_cache_key(raw_title, raw_artist);
     if !force_refresh {
         if let Ok(Some(cached)) = storage.get_cached_lyrics(&cache_key) {

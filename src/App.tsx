@@ -70,7 +70,6 @@ export function App() {
     toggleAlwaysOnTop,
     toggleFullscreen,
     toggleCompactMode,
-    demoControl,
     changePreferSource,
     connectSpotify,
     disconnectSpotifyAuth,
@@ -157,13 +156,13 @@ export function App() {
             }`}
           >
             {playback.statusMessage ||
-              "Play a song in Apple Music, Spotify, or any desktop player — or explore VERSE in Demo Mode."}
+              "Play a song in Apple Music, Spotify, or any desktop player to visualize lyrics."}
           </p>
 
           <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
-              onClick={() => void changePreferSource("demo")}
+              onClick={() => setSettingsOpen(true)}
               className={`flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] transition ${
                 isLight
                   ? "bg-zinc-900 text-white hover:bg-zinc-800"
@@ -171,17 +170,6 @@ export function App() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Enter Demo Mode
-            </button>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className={`rounded-full border px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] transition ${
-                isLight
-                  ? "border-black/15 text-zinc-800 hover:bg-black/5"
-                  : "border-white/15 text-zinc-200 hover:bg-white/10"
-              }`}
-            >
               Source Settings
             </button>
           </div>
@@ -336,15 +324,6 @@ export function App() {
             <RefreshCw className="h-3.5 w-3.5" />
             Retry Multi-Source
           </button>
-          {playback.source !== "demo" && (
-            <button
-              type="button"
-              onClick={() => void changePreferSource("demo")}
-              className="rounded-full border border-current/15 px-4 py-2 text-xs font-medium opacity-80 transition hover:opacity-100"
-            >
-              Try Demo Mode
-            </button>
-          )}
         </div>
       </div>
     );
@@ -407,7 +386,6 @@ export function App() {
         onAdjustLyricOffset={adjustLyricOffset}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenLyricsSearch={() => setLyricsSearchOpen(true)}
-        onDemoControl={(action, valueMs) => void demoControl(action, valueMs)}
       />
 
       <LyricsSearchModal
@@ -423,8 +401,6 @@ export function App() {
         visualMode={settings.visualMode}
         cameraAngle={settings.cameraAngle}
         theme={resolvedTheme}
-        isDemo={playback.source === "demo"}
-        isPlaying={playback.isPlaying}
         alwaysOnTop={alwaysOnTop}
         compactMode={settings.compactMode}
         isFullscreen={isFullscreen}
@@ -432,9 +408,6 @@ export function App() {
         onSelectMode={setVisualMode}
         onToggleCameraAngle={toggleCameraAngle}
         onToggleTheme={toggleTheme}
-        onToggleDemoPlay={() => void demoControl("toggle")}
-        onDemoPrev={() => void demoControl("prev")}
-        onDemoNext={() => void demoControl("next")}
         onToggleAlwaysOnTop={toggleAlwaysOnTop}
         onToggleCompact={toggleCompactMode}
         onToggleFullscreen={toggleFullscreen}

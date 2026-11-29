@@ -86,10 +86,148 @@ struct SpotifyTimelineGuard {
     track_id: String,
     last_raw_ms: u64,
     last_pos_ms: u64,
+    last_candidate_ms: u64,
     observed_at: Instant,
     was_playing: bool,
     regression_streak: u8,
+    confirmed_behind_polls: u8,
     pending_backward: Option<PendingSpotifyBackwardSeek>,
+}
+
+/// Resolves Spotify API timeline and returns `(position_ms, timeline_authoritative)`.
+fn resolve_spotify_timeline(
+    tg: &mut Option<SpotifyTimelineGuard>,
+    track_id: &str,
+    is_playing: bool,
+    raw_server_pos: u64,
+    candidate_pos: u64,
+    duration_ms: u64,
+    now_instant: Instant,
+) -> (u64, bool) {
+    let mut streak = 0u8;
+    let mut behind_polls = 0u8;
+    let mut next_pending_backward: Option<PendingSpotifyBackwardSeek> = None;
+    let mut authoritative = false;
+
+    let guarded_pos = if !is_playing {
+        authoritative = tg
+            .as_ref()
+            .is_none_or(|prev| prev.track_id != track_id || prev.was_playing);
+        match tg.as_ref() {
+            Some(prev) if prev.track_id == track_id && prev.last_pos_ms > 1500 && raw_server_pos < 500 => {
+                prev.last_pos_ms
+            }
+            _ => candidate_pos,
+        }
+    } else {
+        match tg.as_ref() {
+            Some(prev) if prev.track_id == track_id && !prev.was_playing => {
+                authoritative = true;
+                if prev.last_pos_ms > 1500 && candidate_pos < 500 {
+                    prev.last_pos_ms
+                } else {
+                    candidate_pos.max(prev.last_pos_ms)
+                }
+            }
+            Some(prev) if prev.track_id == track_id && prev.was_playing => {
+                let elapsed = now_instant.saturating_duration_since(prev.observed_at).as_millis() as u64;
+                let expected = prev.last_pos_ms.saturating_add(elapsed);
+                let is_backward_jump = raw_server_pos.saturating_add(2200) < prev.last_raw_ms;
+                if is_backward_jump {
+                    let (first_seen, polls) = match prev.pending_backward.as_ref() {
+                        Some(pending) if pending.raw_server_ms.abs_diff(raw_server_pos) <= 1500 => {
+                            (pending.first_seen, pending.polls.saturating_add(1))
+                        }
+                        _ => (now_instant, 1),
+                    };
+                    if polls >= 2 {
+                        let catchup_ms = now_instant.saturating_duration_since(first_seen).as_millis() as u64;
+                        let adjusted = candidate_pos.saturating_add(catchup_ms);
+                        eprintln!(
+                            "[VERSE][SYNC][spotify] Confirmed backward seek on '{track_id}': {expected}ms -> {adjusted}ms (+{catchup_ms}ms)"
+                        );
+                        authoritative = true;
+                        adjusted
+                    } else {
+                        next_pending_backward = Some(PendingSpotifyBackwardSeek {
+                            raw_server_ms: raw_server_pos,
+                            first_seen,
+                            polls,
+                        });
+                        expected.max(prev.last_pos_ms)
+                    }
+                } else if candidate_pos < expected {
+                    let regression = expected.saturating_sub(candidate_pos);
+                    streak = prev.regression_streak.saturating_add(1);
+
+                    // If Spotify API reports monotonically advancing progress_ms behind expected (e.g. Wi-Fi buffer at start),
+                    // or explicitly holds progress_ms=0 twice during track start buffering, re-align cleanly!
+                    let server_advancing =
+                        raw_server_pos > prev.last_raw_ms && candidate_pos > prev.last_candidate_ms.saturating_add(80);
+                    let startup_buffer_hold =
+                        prev.last_raw_ms == 0 && raw_server_pos == 0 && expected < 4000 && streak >= 2;
+                    if server_advancing && regression >= 100 {
+                        behind_polls = prev.confirmed_behind_polls.saturating_add(1);
+                    }
+
+                    if startup_buffer_hold || behind_polls >= 2 {
+                        eprintln!(
+                            "[VERSE][SYNC][spotify] Realigned to buffered player clock on '{track_id}': {expected}ms -> {candidate_pos}ms"
+                        );
+                        streak = 0;
+                        behind_polls = 0;
+                        authoritative = true;
+                        candidate_pos
+                    } else {
+                        if regression >= 150 {
+                            eprintln!(
+                                "[VERSE][SYNC][spotify] Blocked backward regression on '{track_id}': -{regression}ms (expected={expected}ms, api={candidate_pos}ms, streak={streak})"
+                            );
+                        }
+                        if streak >= 3 && expected > 4500 {
+                            let rate_num = if regression > 1500 { 75 } else { 90 };
+                            prev.last_pos_ms.saturating_add((elapsed * rate_num) / 100)
+                        } else {
+                            expected.max(prev.last_pos_ms)
+                        }
+                    }
+                } else {
+                    if candidate_pos > expected.saturating_add(300) {
+                        authoritative = true;
+                    }
+                    candidate_pos
+                }
+            }
+            _ => {
+                authoritative = true;
+                candidate_pos
+            }
+        }
+    };
+
+    let clamped = if duration_ms > 0 {
+        guarded_pos.min(duration_ms)
+    } else {
+        guarded_pos
+    };
+    let stored_raw = if next_pending_backward.is_some() {
+        tg.as_ref().map_or(raw_server_pos, |p| p.last_raw_ms)
+    } else {
+        raw_server_pos
+    };
+
+    *tg = Some(SpotifyTimelineGuard {
+        track_id: track_id.to_string(),
+        last_raw_ms: stored_raw,
+        last_pos_ms: clamped,
+        last_candidate_ms: candidate_pos,
+        observed_at: now_instant,
+        was_playing: is_playing,
+        regression_streak: streak,
+        confirmed_behind_polls: behind_polls,
+        pending_backward: next_pending_backward,
+    });
+    (clamped, authoritative)
 }
 
 /// Manages Spotify PKCE OAuth authorization, token refresh, and playback polling.
@@ -276,7 +414,6 @@ impl SpotifyService {
         http: &Client,
         storage: &Storage,
         client_id: &str,
-        demo_track_count: usize,
     ) -> Result<Option<PlaybackState>, String> {
         // Return fresh cached poll (< 700ms old) with local elapsed interpolation to stay well under rate limits.
         if let Ok(guard) = self.last_poll.lock() {
@@ -365,7 +502,7 @@ impl SpotifyService {
                 .await
                 .map_err(|e| format!("Invalid JSON from Spotify currently-playing: {e}"))?;
             self.set_error(None);
-            map_spotify_response(body, demo_track_count)
+            map_spotify_response(body)
         } else {
             let err_text = resp.text().await.unwrap_or_default();
             let msg = format!("Spotify API returned HTTP {status_code}: {err_text}");
@@ -385,72 +522,17 @@ impl SpotifyService {
                     .min(pb.duration_ms.max(pb.position_ms));
             }
             if let Ok(mut tg) = self.timeline_guard.lock() {
-                let mut streak = 0u8;
-                let mut next_pending_backward: Option<PendingSpotifyBackwardSeek> = None;
-                let guarded_pos = match tg.as_ref() {
-                    Some(prev) if prev.track_id == pb.track_id && prev.was_playing && pb.is_playing => {
-                        let elapsed = now_instant.saturating_duration_since(prev.observed_at).as_millis() as u64;
-                        let expected = prev.last_pos_ms.saturating_add(elapsed);
-                        let is_backward_jump = raw_server_pos.saturating_add(2200) < prev.last_raw_ms;
-                        if is_backward_jump {
-                            let (first_seen, polls) = match prev.pending_backward.as_ref() {
-                                Some(pending) if pending.raw_server_ms.abs_diff(raw_server_pos) <= 1500 => {
-                                    (pending.first_seen, pending.polls.saturating_add(1))
-                                }
-                                _ => (now_instant, 1),
-                            };
-                            if polls >= 2 {
-                                let catchup_ms = now_instant.saturating_duration_since(first_seen).as_millis() as u64;
-                                let adjusted = pb.position_ms.saturating_add(catchup_ms);
-                                eprintln!(
-                                    "[VERSE][SYNC][spotify] Confirmed backward seek on '{}': {expected}ms -> {adjusted}ms (+{catchup_ms}ms)",
-                                    pb.track_id
-                                );
-                                adjusted
-                            } else {
-                                next_pending_backward = Some(PendingSpotifyBackwardSeek {
-                                    raw_server_ms: raw_server_pos,
-                                    first_seen,
-                                    polls,
-                                });
-                                expected.max(prev.last_pos_ms)
-                            }
-                        } else if pb.position_ms < expected {
-                            let regression = expected.saturating_sub(pb.position_ms);
-                            streak = prev.regression_streak.saturating_add(1);
-                            if regression >= 150 {
-                                eprintln!(
-                                    "[VERSE][SYNC][spotify] Blocked backward regression on '{}': -{regression}ms (expected={expected}ms, api={}ms, streak={streak})",
-                                    pb.track_id, pb.position_ms
-                                );
-                            }
-                            if streak >= 3 && expected > 4500 {
-                                let rate_num = if regression > 1500 { 75 } else { 90 };
-                                prev.last_pos_ms.saturating_add((elapsed * rate_num) / 100)
-                            } else {
-                                expected.max(prev.last_pos_ms)
-                            }
-                        } else {
-                            pb.position_ms
-                        }
-                    }
-                    _ => pb.position_ms,
-                };
-                pb.position_ms = guarded_pos.min(pb.duration_ms.max(guarded_pos));
-                let stored_raw = if next_pending_backward.is_some() {
-                    tg.as_ref().map_or(raw_server_pos, |p| p.last_raw_ms)
-                } else {
-                    raw_server_pos
-                };
-                *tg = Some(SpotifyTimelineGuard {
-                    track_id: pb.track_id.clone(),
-                    last_raw_ms: stored_raw,
-                    last_pos_ms: pb.position_ms,
-                    observed_at: now_instant,
-                    was_playing: pb.is_playing,
-                    regression_streak: streak,
-                    pending_backward: next_pending_backward,
-                });
+                let (pos, auth) = resolve_spotify_timeline(
+                    &mut tg,
+                    &pb.track_id,
+                    pb.is_playing,
+                    raw_server_pos,
+                    pb.position_ms,
+                    pb.duration_ms,
+                    now_instant,
+                );
+                pb.position_ms = pos;
+                pb.timeline_authoritative = auth;
             }
             pb.sample_age_ms = 0;
         } else if let Ok(mut tg) = self.timeline_guard.lock() {
@@ -468,10 +550,7 @@ impl SpotifyService {
     }
 }
 
-fn map_spotify_response(
-    resp: CurrentlyPlayingResponse,
-    demo_track_count: usize,
-) -> Option<PlaybackState> {
+fn map_spotify_response(resp: CurrentlyPlayingResponse) -> Option<PlaybackState> {
     let item = resp.item?;
     if item.item_type.as_deref().unwrap_or("track") != "track" {
         return None;
@@ -538,8 +617,8 @@ fn map_spotify_response(
         timestamp_unix_ms: unix_timestamp_ms(),
         source_app: Some("Spotify".to_string()),
         status_message: Some("Live via Spotify Connect".to_string()),
-        demo_track_index: None,
-        demo_track_count,
+        sync_seq: 0,
+        timeline_authoritative: false,
     })
 }
 
@@ -874,5 +953,64 @@ mod tests {
         assert!(url.contains("code_challenge=challenge123"));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A43821%2Fcallback"));
         assert!(!url.contains("client_secret"));
+    }
+
+    #[test]
+    fn startup_wifi_buffer_hold_and_advancing_realign_prevents_ahead_lyrics() {
+        let t0 = Instant::now();
+        let mut guard: Option<SpotifyTimelineGuard> = None;
+
+        // Track starts at 0ms while Wi-Fi buffers
+        let (p0, _) = resolve_spotify_timeline(&mut guard, "sp:1", true, 0, 0, 200_000, t0);
+        assert_eq!(p0, 0);
+
+        // +800ms later: Spotify still reports progress_ms=0 (hold cleanly)
+        let (p1, _) = resolve_spotify_timeline(
+            &mut guard,
+            "sp:1",
+            true,
+            0,
+            0,
+            200_000,
+            t0 + Duration::from_millis(800),
+        );
+        assert_eq!(p1, 800);
+
+        // +1600ms: third poll still 0 -> holds back to 0 during startup buffer!
+        let (p2, auth2) = resolve_spotify_timeline(
+            &mut guard,
+            "sp:1",
+            true,
+            0,
+            0,
+            200_000,
+            t0 + Duration::from_millis(1600),
+        );
+        assert_eq!(p2, 0);
+        assert!(auth2);
+
+        // +2100ms & +2900ms: audio plays at 300ms -> 1100ms; 2 consecutive advancing polls realign to 1100ms
+        let (p3, _) = resolve_spotify_timeline(
+            &mut guard,
+            "sp:1",
+            true,
+            300,
+            300,
+            200_000,
+            t0 + Duration::from_millis(2100),
+        );
+        assert_eq!(p3, 500);
+
+        let (p4, auth4) = resolve_spotify_timeline(
+            &mut guard,
+            "sp:1",
+            true,
+            1100,
+            1100,
+            200_000,
+            t0 + Duration::from_millis(2900),
+        );
+        assert_eq!(p4, 1100);
+        assert!(auth4);
     }
 }

@@ -8,7 +8,6 @@ import { samplePlaybackClockMs } from "../lib/lyricSync";
 import { cycleVisualMode, normalizeVisualMode, VISUAL_MODES } from "../lib/modes";
 import {
   applyLyricsCandidate,
-  controlDemoPlayback,
   DEFAULT_SETTINGS,
   disconnectSpotify,
   fetchLyrics,
@@ -21,6 +20,7 @@ import {
   isIdlePlayback,
   isWindowFullscreen,
   isWindowMaximized,
+  listenPlaybackStateChanged,
   listenSpotifyStatusChanged,
   listenSystemThemeChanged,
   listenWindowFocusChanged,
@@ -35,7 +35,6 @@ import {
 import type {
   AppSettings,
   ColorPalette,
-  DemoControlAction,
   LyricsCandidate,
   LyricsResult,
   PlaybackClock,
@@ -50,7 +49,7 @@ import type {
 } from "../types/verse";
 
 const IDLE_TIMEOUT_MS = 3200;
-const POLL_INTERVAL_MS = 220;
+const POLL_INTERVAL_MS = 450;
 const UI_PROGRESS_TICK_MS = 100;
 
 export interface VerseSession {
@@ -83,7 +82,6 @@ export interface VerseSession {
   toggleAlwaysOnTop: () => void;
   toggleFullscreen: () => void;
   toggleCompactMode: () => void;
-  demoControl: (action: DemoControlAction, valueMs?: number, trackIndex?: number) => Promise<void>;
   changePreferSource: (source: PreferSource) => Promise<void>;
   connectSpotify: (clientId: string) => Promise<void>;
   disconnectSpotifyAuth: () => Promise<void>;
@@ -93,8 +91,9 @@ export interface VerseSession {
 }
 
 const INITIAL_PLAYBACK: PlaybackState = {
-  source: "demo",
+  source: "systemMedia",
   isPlaying: false,
+  playbackStatus: "idle",
   trackId: "",
   title: "",
   artist: "",
@@ -106,8 +105,6 @@ const INITIAL_PLAYBACK: PlaybackState = {
   timestampUnixMs: Date.now(),
   sourceApp: null,
   statusMessage: null,
-  demoTrackIndex: 0,
-  demoTrackCount: 3,
 };
 
 export function useVerseSession(): VerseSession {
@@ -152,6 +149,7 @@ export function useVerseSession(): VerseSession {
   });
   const pollSeqRef = useRef<number>(0);
   const lastAppliedSeqRef = useRef<number>(0);
+  const lastBackendSyncSeqRef = useRef<number>(0);
   const activeTrackKeyRef = useRef<string>("");
   const activeSongMetaRef = useRef<string>("");
   const loadedTrackKeyRef = useRef<string>("");
@@ -167,8 +165,14 @@ export function useVerseSession(): VerseSession {
     songMetaKey: string;
     startedPerfMs: number;
     audioPosMs: number;
-    wasTransientStatus: boolean;
+    wasIdleDropout: boolean;
+    wasBuffering: boolean;
     pausedPolls: number;
+  } | null>(null);
+  const lastReportedPosRef = useRef<{
+    songMetaKey: string;
+    posMs: number;
+    advancingStreak: number;
   } | null>(null);
   const pendingBackwardSeekRef = useRef<{
     targetPosMs: number;
@@ -270,16 +274,26 @@ export function useVerseSession(): VerseSession {
       if (pollSeq !== undefined) {
         lastAppliedSeqRef.current = pollSeq;
       }
+      if (next.syncSeq && next.syncSeq < lastBackendSyncSeqRef.current) {
+        return;
+      }
+      if (next.syncSeq) {
+        lastBackendSyncSeqRef.current = next.syncSeq;
+      }
 
       setPlayback(next);
       const nowPerf = performance.now();
       const rttMs = reqStartPerf !== undefined ? Math.max(0, nowPerf - reqStartPerf) : 0;
       const sampleAgeMs = Math.min(250, next.sampleAgeMs ?? 0);
-      // Spotify already compensates HTTP RTT/2 in Rust; local IPC splits local COM/IPC latency
-      const anchorPerf =
-        reqStartPerf !== undefined && next.source !== "spotify" && next.source !== "demo"
-          ? nowPerf - sampleAgeMs - Math.min(25, rttMs * 0.5)
-          : nowPerf - sampleAgeMs;
+      // Cancel IPC queueing/resize/background-throttle delay using Rust's exact kernel timestamp
+      const rawIpcLag = next.timestampUnixMs > 0 ? Date.now() - next.timestampUnixMs : 0;
+      const ipcAgeMs =
+        rawIpcLag >= 0 && rawIpcLag <= 1500
+          ? rawIpcLag
+          : reqStartPerf !== undefined && next.source !== "spotify"
+          ? Math.min(25, rttMs * 0.5)
+          : 0;
+      const anchorPerf = nowPerf - sampleAgeMs - ipcAgeMs;
 
       const hasTrack = !isIdlePlayback(next);
       const nextTrackKey = hasTrack
@@ -325,10 +339,26 @@ export function useVerseSession(): VerseSession {
         }
       };
 
-      // Explicit state transitions (new song, forced control action, pause, resume, buffering)
+      const prevReported = lastReportedPosRef.current;
+      let nextAdvancingStreak = 0;
+      if (hasTrack && nextIsPlaying && prevReported && prevReported.songMetaKey === nextSongMeta) {
+        if (next.positionMs > prevReported.posMs + 80) {
+          nextAdvancingStreak = prevReported.advancingStreak + 1;
+        }
+      }
+      lastReportedPosRef.current = hasTrack
+        ? {
+            songMetaKey: nextSongMeta,
+            posMs: next.positionMs,
+            advancingStreak: nextAdvancingStreak,
+          }
+        : null;
+
+      // Explicit state transitions OR backend-verified authoritative updates (seek, buffer finish, buffer re-alignment)
       // Note: trackId flips on the exact same song (e.g. Spotify <-> GSMTC) do NOT trigger a reset!
       const stateTransition =
         forceSnap ||
+        Boolean(next.timelineAuthoritative) ||
         (trackChanged && !sameSong) ||
         clock.status !== nextStatus ||
         clock.isPlaying !== nextIsPlaying;
@@ -337,10 +367,9 @@ export function useVerseSession(): VerseSession {
         backwardRegressionStreakRef.current = 0;
         pendingBackwardSeekRef.current = null;
 
-        // Track transient non-playing blips on external sources so we can fast-forward lost wall-clock time.
+        // Track buffering/idle/pause outages so real Wi-Fi buffering pauses cleanly while OS dropouts recover cleanly.
         if (
           !forceSnap &&
-          next.source !== "demo" &&
           !nextIsPlaying &&
           lastHealthyPlayRef.current &&
           (!hasTrack || nextSongMeta === lastHealthyPlayRef.current.songMetaKey)
@@ -350,24 +379,26 @@ export function useVerseSession(): VerseSession {
           outageGlitchRef.current = prevOutage && prevOutage.songMetaKey === healthy.songMetaKey
             ? {
                 ...prevOutage,
-                wasTransientStatus:
-                  prevOutage.wasTransientStatus || nextStatus === "buffering" || nextStatus === "idle",
+                wasIdleDropout: prevOutage.wasIdleDropout || nextStatus === "idle",
+                wasBuffering: prevOutage.wasBuffering || nextStatus === "buffering",
                 pausedPolls: prevOutage.pausedPolls + (nextStatus === "paused" ? 1 : 0),
               }
             : {
                 songMetaKey: healthy.songMetaKey,
                 startedPerfMs: healthy.wallPerfMs,
                 audioPosMs: healthy.audioPosMs,
-                wasTransientStatus: nextStatus === "buffering" || nextStatus === "idle",
+                wasIdleDropout: nextStatus === "idle",
+                wasBuffering: nextStatus === "buffering",
                 pausedPolls: nextStatus === "paused" ? 1 : 0,
               };
 
-          // Prevent mid-song 0ms buffering blips from snapping visuals back to word #0.
+          // Preserve monotonic clock when pausing/buffering unless an explicit scrub (> 2.5s) happened.
+          const isPauseScrub = nextStatus === "paused" && Math.abs(next.positionMs - predictedNow) > 2500 && next.positionMs > 500;
           const safeHoldPos =
-            sameSong && predictedNow > 2500 && next.positionMs < 500
+            sameSong && !isPauseScrub && predictedNow > clock.basePosMs && next.positionMs < predictedNow
               ? predictedNow
-              : sameSong && next.positionMs < clock.basePosMs
-              ? clock.basePosMs
+              : sameSong && predictedNow > 1500 && next.positionMs < 500
+              ? predictedNow
               : next.positionMs;
 
           playbackClockRef.current = {
@@ -383,30 +414,29 @@ export function useVerseSession(): VerseSession {
           return;
         }
 
-        // Resuming playback on the same song after a transient glitch/outage: fast-forward lost wall-clock duration!
+        // Resuming playback on the same song: trust player's resumed position (monotonic unless real scrub).
         let resolvedPos = next.positionMs;
         const outage = outageGlitchRef.current;
         const healthy = lastHealthyPlayRef.current;
         if (
           !forceSnap &&
-          next.source !== "demo" &&
+          !next.timelineAuthoritative &&
           nextIsPlaying &&
           hasTrack &&
           healthy &&
           healthy.songMetaKey === nextSongMeta
         ) {
           const glitchWallElapsed = anchorPerf - healthy.wallPerfMs;
-          const isShortTransientGlitch =
+          const isIdleDropoutRecovery =
             glitchWallElapsed > 0 &&
             glitchWallElapsed < 2500 &&
-            ((outage &&
-              outage.songMetaKey === nextSongMeta &&
-              (outage.wasTransientStatus || outage.pausedPolls <= 1)) ||
-              !sameSong);
+            outage &&
+            outage.songMetaKey === nextSongMeta &&
+            !outage.wasBuffering &&
+            (outage.wasIdleDropout || !sameSong);
 
-          // Also detect when player moved forward during a brief pause blip (audio never stopped).
           const audioKeptAdvancing = next.positionMs > healthy.audioPosMs + 120;
-          if (isShortTransientGlitch || (glitchWallElapsed < 3500 && audioKeptAdvancing)) {
+          if (isIdleDropoutRecovery || (!outage?.wasBuffering && glitchWallElapsed < 3500 && audioKeptAdvancing)) {
             const wallExpected = Math.min(
               next.durationMs || Number.MAX_SAFE_INTEGER,
               healthy.audioPosMs + glitchWallElapsed
@@ -416,9 +446,11 @@ export function useVerseSession(): VerseSession {
               resolvedPos = wallExpected;
               recoveredGlitchesRef.current += 1;
               console.info(
-                `[VERSE][SYNC] Caught up +${catchupMs}ms after transient glitch (reported=${next.positionMs}ms -> caughtUp=${Math.round(resolvedPos)}ms)`
+                `[VERSE][SYNC] Caught up +${catchupMs}ms after transient dropout (reported=${next.positionMs}ms -> caughtUp=${Math.round(resolvedPos)}ms)`
               );
             }
+          } else if (outage?.wasBuffering && resolvedPos < 500 && clock.basePosMs > 1500) {
+            resolvedPos = clock.basePosMs;
           }
         }
         outageGlitchRef.current = null;
@@ -438,15 +470,14 @@ export function useVerseSession(): VerseSession {
       }
 
       if (!nextIsPlaying) {
-        // While paused or buffering, reflect explicit scrubs directly (unless mid-track 0ms blip).
         if (
           outageGlitchRef.current &&
-          nextStatus === "paused" &&
           outageGlitchRef.current.songMetaKey === nextSongMeta
         ) {
-          outageGlitchRef.current.pausedPolls += 1;
+          if (nextStatus === "paused") outageGlitchRef.current.pausedPolls += 1;
+          if (nextStatus === "buffering") outageGlitchRef.current.wasBuffering = true;
         }
-        if (absDrift > 50 && !(predictedNow > 2500 && next.positionMs < 500)) {
+        if (absDrift > 50 && !(predictedNow > 1500 && next.positionMs < 500)) {
           playbackClockRef.current = {
             ...clock,
             basePosMs: next.positionMs,
@@ -464,32 +495,30 @@ export function useVerseSession(): VerseSession {
       // Continuous forward playback on the same song: enforce strict monotonicity!
       if (delta < -90) {
         if (Math.abs(delta) >= 2200) {
-          // Demo source scrubs/restarts apply immediately; external sessions require 2 consecutive polls
-          // so a 1-poll zero/stale glitch NEVER restarts the animation or causes lasting delay.
-          let confirmSeek = next.source === "demo";
+          // Require 2 consecutive polls before committing a large backward seek so 1-poll glitches
+          // never restart the lyrics animation or cause lasting delay.
+          let confirmSeek = false;
           let firstSeen = anchorPerf;
 
-          if (!confirmSeek) {
-            const prevPending = pendingBackwardSeekRef.current;
-            if (prevPending && Math.abs(prevPending.targetPosMs - next.positionMs) <= 1500) {
-              firstSeen = prevPending.firstSeenPerfMs;
-              const nextPolls = prevPending.polls + 1;
-              if (nextPolls >= 2) {
-                confirmSeek = true;
-              } else {
-                pendingBackwardSeekRef.current = {
-                  targetPosMs: next.positionMs,
-                  firstSeenPerfMs: firstSeen,
-                  polls: nextPolls,
-                };
-              }
+          const prevPending = pendingBackwardSeekRef.current;
+          if (prevPending && Math.abs(prevPending.targetPosMs - next.positionMs) <= 1500) {
+            firstSeen = prevPending.firstSeenPerfMs;
+            const nextPolls = prevPending.polls + 1;
+            if (nextPolls >= 2) {
+              confirmSeek = true;
             } else {
               pendingBackwardSeekRef.current = {
                 targetPosMs: next.positionMs,
-                firstSeenPerfMs: anchorPerf,
-                polls: 1,
+                firstSeenPerfMs: firstSeen,
+                polls: nextPolls,
               };
             }
+          } else {
+            pendingBackwardSeekRef.current = {
+              targetPosMs: next.positionMs,
+              firstSeenPerfMs: anchorPerf,
+              polls: 1,
+            };
           }
 
           if (confirmSeek) {
@@ -540,7 +569,7 @@ export function useVerseSession(): VerseSession {
       // catch up monotonically alongside any forward jump from the player.
       let targetForwardPos = next.positionMs;
       const healthy = lastHealthyPlayRef.current;
-      if (healthy && healthy.songMetaKey === nextSongMeta && next.source !== "demo") {
+      if (healthy && healthy.songMetaKey === nextSongMeta) {
         const wallExpected = Math.min(
           next.durationMs || Number.MAX_SAFE_INTEGER,
           healthy.audioPosMs + Math.max(0, anchorPerf - healthy.wallPerfMs)
@@ -581,13 +610,40 @@ export function useVerseSession(): VerseSession {
 
   useEffect(() => {
     let cancelled = false;
+    let unlistenPlayback: (() => void) | null = null;
     let unlistenSpotify: (() => void) | null = null;
     let unlistenTheme: (() => void) | null = null;
     let unlistenResize: (() => void) | null = null;
     let unlistenFocus: (() => void) | null = null;
+    let resizeSyncTimer: number | null = null;
 
+    const triggerImmediateSync = (snap = false) => {
+      outageGlitchRef.current = null;
+      lastHealthyPlayRef.current = null;
+      const reqStarted = performance.now();
+      const mySeq = ++pollSeqRef.current;
+      void getPlaybackState()
+        .then((pb) => {
+          if (!cancelled) applyPlaybackState(pb, snap, reqStarted, mySeq);
+        })
+        .catch(() => {
+          // Ignore transient sync error on focus/resize
+        });
+    };
+
+    const onVisibilitySnap = () => {
+      if (document.visibilityState === "visible") {
+        // Gentle non-destructive sync check only after returning from hidden/minimized state
+        void getPlaybackState()
+          .then((pb) => {
+            if (!cancelled) applyPlaybackState(pb, false);
+          })
+          .catch(() => {});
+      }
+    };
     const onBrowserFocus = () => setIsWindowFocused(true);
     const onBrowserBlur = () => setIsWindowFocused(false);
+    document.addEventListener("visibilitychange", onVisibilitySnap);
     window.addEventListener("focus", onBrowserFocus);
     window.addEventListener("blur", onBrowserBlur);
 
@@ -609,7 +665,7 @@ export function useVerseSession(): VerseSession {
         setOsTheme(initialOsTheme);
         setIsMaximized(initialMax);
         const mySeq = ++pollSeqRef.current;
-    applyPlaybackState(initialPlayback, true, undefined, mySeq);
+        applyPlaybackState(initialPlayback, true, undefined, mySeq);
 
         if (loadedSettings.alwaysOnTop) {
           void setWindowAlwaysOnTop(true);
@@ -618,10 +674,17 @@ export function useVerseSession(): VerseSession {
           void setWindowSize(460, 280);
         }
 
+        // Permanent Rust push-event stream (stays synced while minimized, unfocused, or resizing)
+        unlistenPlayback = await listenPlaybackStateChanged((pb) => {
+          if (!cancelled) {
+            applyPlaybackState(pb, false);
+          }
+        });
+
         unlistenSpotify = await listenSpotifyStatusChanged((nextStatus) => {
           if (!cancelled) {
             setSpotifyStatus(nextStatus);
-            void getPlaybackState().then((pb) => applyPlaybackState(pb, true));
+            triggerImmediateSync(true);
           }
         });
 
@@ -646,8 +709,11 @@ export function useVerseSession(): VerseSession {
     void init();
     return () => {
       cancelled = true;
+      if (resizeSyncTimer !== null) window.clearTimeout(resizeSyncTimer);
+      document.removeEventListener("visibilitychange", onVisibilitySnap);
       window.removeEventListener("focus", onBrowserFocus);
       window.removeEventListener("blur", onBrowserBlur);
+      if (unlistenPlayback) unlistenPlayback();
       if (unlistenSpotify) unlistenSpotify();
       if (unlistenTheme) unlistenTheme();
       if (unlistenResize) unlistenResize();
@@ -872,14 +938,6 @@ export function useVerseSession(): VerseSession {
     }
   }, [updateSettings]);
 
-  const demoControl = useCallback(
-    async (action: DemoControlAction, valueMs?: number, trackIndex?: number) => {
-      const next = await controlDemoPlayback(action, valueMs, trackIndex);
-      applyPlaybackState(next, true);
-    },
-    [applyPlaybackState]
-  );
-
   const changePreferSource = useCallback(
     async (preferSource: PreferSource) => {
       updateSettings({ preferSource });
@@ -966,28 +1024,6 @@ export function useVerseSession(): VerseSession {
           e.preventDefault();
           toggleFullscreen();
           break;
-        case " ":
-          e.preventDefault();
-          if (playback.source === "demo") {
-            void demoControl("toggle");
-          }
-          break;
-        case "ArrowLeft":
-        case "p":
-        case "P":
-          if (playback.source === "demo") {
-            e.preventDefault();
-            void demoControl("prev");
-          }
-          break;
-        case "ArrowRight":
-        case "n":
-        case "N":
-          if (playback.source === "demo") {
-            e.preventDefault();
-            void demoControl("next");
-          }
-          break;
         case "f":
         case "F":
           toggleFullscreen();
@@ -1042,9 +1078,7 @@ export function useVerseSession(): VerseSession {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     adjustLyricOffset,
-    demoControl,
     isFullscreen,
-    playback.source,
     setVisualMode,
     settingsOpen,
     toggleAlwaysOnTop,
@@ -1088,7 +1122,6 @@ export function useVerseSession(): VerseSession {
       toggleAlwaysOnTop,
       toggleFullscreen,
       toggleCompactMode,
-      demoControl,
       changePreferSource,
       connectSpotify,
       disconnectSpotifyAuth,
@@ -1123,7 +1156,6 @@ export function useVerseSession(): VerseSession {
       toggleAlwaysOnTop,
       toggleFullscreen,
       toggleCompactMode,
-      demoControl,
       changePreferSource,
       connectSpotify,
       disconnectSpotifyAuth,

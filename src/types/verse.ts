@@ -1,8 +1,8 @@
-export type PlaybackSource = "demo" | "systemMedia" | "spotify" | "appleMusic";
+export type PlaybackSource = "systemMedia" | "spotify" | "appleMusic";
 
 export type PlaybackPlayState = "playing" | "paused" | "buffering" | "idle";
 
-export type PreferSource = "auto" | "demo" | "system" | "spotify" | "apple_music";
+export type PreferSource = "auto" | "system" | "spotify" | "apple_music";
 
 export type VisualMode = "neural";
 
@@ -15,15 +15,6 @@ export type ThemeMode = "system" | "dark" | "light";
 export type ResolvedTheme = "dark" | "light";
 
 export type LyricsStatus = "synced" | "plain" | "instrumental" | "notFound" | "error";
-
-export type DemoControlAction =
-  | "toggle"
-  | "play"
-  | "pause"
-  | "seek"
-  | "next"
-  | "prev"
-  | "select";
 
 export interface PlaybackState {
   source: PlaybackSource;
@@ -41,8 +32,8 @@ export interface PlaybackState {
   timestampUnixMs: number;
   sourceApp?: string | null;
   statusMessage?: string | null;
-  demoTrackIndex?: number | null;
-  demoTrackCount: number;
+  syncSeq?: number;
+  timelineAuthoritative?: boolean;
 }
 
 export interface PlaybackClock {

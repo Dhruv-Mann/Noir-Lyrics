@@ -110,7 +110,7 @@ export function getResolvedLineWords(line: LyricLine, nextLineTimeMs?: number): 
       : nextLineTimeMs && nextLineTimeMs > line.timeMs
       ? Math.max(line.timeMs + 900, nextLineTimeMs - 120)
       : line.timeMs + 3600;
-  const estSungSpan = Math.min(5500, Math.max(1600, tokens.length * 520));
+  const estSungSpan = Math.min(3200, Math.max(850, tokens.length * 280));
   const lineEnd = Math.min(rawLineEnd, line.timeMs + estSungSpan);
   const span = Math.max(600, lineEnd - line.timeMs);
   const totalChars = tokens.reduce((acc, t) => acc + Math.max(2, t.length), 0);

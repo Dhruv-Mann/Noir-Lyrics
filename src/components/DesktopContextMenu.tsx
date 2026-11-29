@@ -3,12 +3,8 @@ import {
   Check,
   Maximize2,
   Moon,
-  Pause,
   PictureInPicture2,
   Pin,
-  Play,
-  SkipBack,
-  SkipForward,
   SlidersHorizontal,
   Sun,
 } from "lucide-react";
@@ -22,8 +18,6 @@ interface DesktopContextMenuProps {
   visualMode: VisualMode;
   cameraAngle: CameraAngle;
   theme: ResolvedTheme;
-  isDemo: boolean;
-  isPlaying: boolean;
   alwaysOnTop: boolean;
   compactMode: boolean;
   isFullscreen: boolean;
@@ -31,9 +25,6 @@ interface DesktopContextMenuProps {
   onSelectMode: (mode: VisualMode) => void;
   onToggleCameraAngle: () => void;
   onToggleTheme: () => void;
-  onToggleDemoPlay: () => void;
-  onDemoPrev: () => void;
-  onDemoNext: () => void;
   onToggleAlwaysOnTop: () => void;
   onToggleCompact: () => void;
   onToggleFullscreen: () => void;
@@ -45,8 +36,6 @@ export function DesktopContextMenu({
   visualMode,
   cameraAngle,
   theme,
-  isDemo,
-  isPlaying,
   alwaysOnTop,
   compactMode,
   isFullscreen,
@@ -54,9 +43,6 @@ export function DesktopContextMenu({
   onSelectMode,
   onToggleCameraAngle,
   onToggleTheme,
-  onToggleDemoPlay,
-  onDemoPrev,
-  onDemoNext,
   onToggleAlwaysOnTop,
   onToggleCompact,
   onToggleFullscreen,
@@ -90,7 +76,7 @@ export function DesktopContextMenu({
   const menuWidth = 280;
   const maxHeight =
     typeof window !== "undefined" ? Math.max(220, window.innerHeight - 24) : 520;
-  const approxHeight = Math.min(maxHeight, isDemo ? 430 : 340);
+  const approxHeight = Math.min(maxHeight, 340);
   const left = Math.max(
     12,
     Math.min(
@@ -160,64 +146,6 @@ export function DesktopContextMenu({
           );
         })}
       </div>
-
-      {isDemo && (
-        <>
-          <div className={dividerClass} />
-          <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] opacity-50">
-            Demo Playback
-          </div>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onToggleDemoPlay();
-              onClose();
-            }}
-            className={itemClass}
-          >
-            <span className="flex items-center gap-2">
-              {isPlaying ? (
-                <Pause className="h-3.5 w-3.5 opacity-75" />
-              ) : (
-                <Play className="h-3.5 w-3.5 opacity-75" />
-              )}
-              <span>{isPlaying ? "Pause Demo" : "Play Demo"}</span>
-            </span>
-            <kbd className="font-time text-[10px] opacity-55">Space</kbd>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onDemoPrev();
-              onClose();
-            }}
-            className={itemClass}
-          >
-            <span className="flex items-center gap-2">
-              <SkipBack className="h-3.5 w-3.5 opacity-75" />
-              <span>Previous Track</span>
-            </span>
-            <kbd className="font-time text-[10px] opacity-55">P</kbd>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onDemoNext();
-              onClose();
-            }}
-            className={itemClass}
-          >
-            <span className="flex items-center gap-2">
-              <SkipForward className="h-3.5 w-3.5 opacity-75" />
-              <span>Next Track</span>
-            </span>
-            <kbd className="font-time text-[10px] opacity-55">N</kbd>
-          </button>
-        </>
-      )}
 
       <div className={dividerClass} />
 

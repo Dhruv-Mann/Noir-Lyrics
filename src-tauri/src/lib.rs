@@ -1,4 +1,3 @@
-mod demo;
 mod lrc;
 mod lyrics_client;
 mod media_linux;
@@ -8,7 +7,6 @@ mod models;
 mod spotify;
 mod storage;
 
-use demo::DemoPlayer;
 use models::{
     unix_timestamp_ms, AppSettings, LyricsCandidate, LyricsResult, PlatformCapabilities,
     PlaybackPlayState, PlaybackSource, PlaybackState, SpotifyStatus,
@@ -16,12 +14,23 @@ use models::{
 use reqwest::Client;
 use spotify::SpotifyService;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use storage::Storage;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const SESSION_DROPOUT_GRACE_MS: u128 = 1500;
+static NEXT_SYNC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_sync_seq() -> u64 {
+    NEXT_SYNC_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn stamp_sync_seq(mut pb: PlaybackState) -> PlaybackState {
+    pb.sync_seq = next_sync_seq();
+    pb
+}
 
 pub struct LastExternalPlayback {
     pub prefer_source: String,
@@ -32,7 +41,6 @@ pub struct LastExternalPlayback {
 pub struct AppState {
     pub storage: Arc<Storage>,
     pub settings: RwLock<AppSettings>,
-    pub demo: DemoPlayer,
     pub spotify: Arc<SpotifyService>,
     http: OnceLock<Client>,
     pub app_data_dir: PathBuf,
@@ -58,16 +66,6 @@ impl AppState {
 #[tauri::command]
 async fn get_playback_state(state: State<'_, AppState>) -> Result<PlaybackState, String> {
     resolve_playback_state(&state).await
-}
-
-#[tauri::command]
-async fn control_demo_playback(
-    state: State<'_, AppState>,
-    action: String,
-    value_ms: Option<u64>,
-    track_index: Option<usize>,
-) -> Result<PlaybackState, String> {
-    state.demo.control(&action, value_ms, track_index)
 }
 
 #[tauri::command]
@@ -253,16 +251,14 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
             .map_err(|_| "Settings lock poisoned".to_string())?;
         (guard.prefer_source.clone(), guard.spotify_client_id.clone())
     };
-    let demo_count = state.demo.track_count();
 
     match prefer_source.as_str() {
-        "demo" => Ok(state.demo.current_state()),
         "spotify" => {
             let status = state
                 .spotify
                 .status_for_client(&state.storage, &spotify_client_id);
             if !status.configured || !status.connected {
-                return Ok(idle_playback_state(
+                return Ok(stamp_sync_seq(idle_playback_state(
                     PlaybackSource::Spotify,
                     "Spotify Not Connected",
                     "Connect Spotify PKCE in Settings",
@@ -272,116 +268,115 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
                             .last_error
                             .unwrap_or_else(|| "Configure your Spotify Client ID and connect in Settings".to_string()),
                     ),
-                    demo_count,
-                ));
+                )));
             }
             let http = state.http()?;
             match state
                 .spotify
-                .get_playback_with_client_id(
-                    http,
-                    &state.storage,
-                    &spotify_client_id,
-                    demo_count,
-                )
+                .get_playback_with_client_id(http, &state.storage, &spotify_client_id)
                 .await
             {
-                Ok(Some(pb)) => Ok(pb),
-                Ok(None) => Ok(idle_playback_state(
+                Ok(Some(pb)) => return Ok(stamp_sync_seq(pb)),
+                Ok(None) => Ok(stamp_sync_seq(idle_playback_state(
                     PlaybackSource::Spotify,
                     "Nothing Playing on Spotify",
                     "Spotify Connect",
                     Some("Spotify"),
                     Some("Start playing a track in Spotify to sync lyrics".to_string()),
-                    demo_count,
-                )),
-                Err(err) => Ok(idle_playback_state(
+                ))),
+                Err(err) => Ok(stamp_sync_seq(idle_playback_state(
                     PlaybackSource::Spotify,
                     "Spotify Unavailable",
                     "Spotify Connect",
                     Some("Spotify"),
                     Some(err),
-                    demo_count,
-                )),
+                ))),
             }
         }
         "apple_music" => {
             if let Some(pb) = query_apple_music_platform().await {
                 remember_external_playback(state, "apple_music", &pb);
-                return Ok(pb);
+                return Ok(stamp_sync_seq(pb));
             }
             if let Some(bridged) = try_bridge_external_dropout(state, "apple_music") {
-                return Ok(bridged);
+                return Ok(stamp_sync_seq(bridged));
             }
             let hint = if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
                 "Open Apple Music and play a track to sync lyrics"
             } else {
                 "Apple Music desktop detection is supported on Windows (GSMTC) and macOS (Music.app)"
             };
-            Ok(idle_playback_state(
+            Ok(stamp_sync_seq(idle_playback_state(
                 PlaybackSource::AppleMusic,
                 "Apple Music Not Active",
                 "Apple Music",
                 Some("Apple Music"),
                 Some(hint.to_string()),
-                demo_count,
-            ))
+            )))
         }
         "system" => {
             if let Some(pb) = query_system_media_platform().await {
                 remember_external_playback(state, "system", &pb);
-                return Ok(pb);
+                return Ok(stamp_sync_seq(pb));
             }
             if let Some(bridged) = try_bridge_external_dropout(state, "system") {
-                return Ok(bridged);
+                return Ok(stamp_sync_seq(bridged));
             }
-            Ok(idle_playback_state(
+            Ok(stamp_sync_seq(idle_playback_state(
                 PlaybackSource::SystemMedia,
                 "No Active Media Session",
                 "System Media",
                 None,
                 Some("Play music in Spotify, Apple Music, or a browser to sync".to_string()),
-                demo_count,
-            ))
+            )))
         }
-        // "auto"
+        // "auto": Prefer active local desktop media (<2ms WinRT/SMTC sync) before remote Spotify Web API.
         _ => {
+            let local_pb = query_system_media_platform().await;
+            if let Some(pb) = local_pb.as_ref() {
+                if pb.is_playing || pb.playback_status == PlaybackPlayState::Buffering {
+                    remember_external_playback(state, "auto", pb);
+                    return Ok(stamp_sync_seq(pb.clone()));
+                }
+            }
+
             if !spotify_client_id.trim().is_empty() && state.spotify.has_tokens(&state.storage) {
                 if let Ok(http) = state.http() {
                     if let Ok(Some(pb)) = state
                         .spotify
-                        .get_playback_with_client_id(
-                            http,
-                            &state.storage,
-                            &spotify_client_id,
-                            demo_count,
-                        )
+                        .get_playback_with_client_id(http, &state.storage, &spotify_client_id)
                         .await
                     {
                         if pb.is_playing {
                             remember_external_playback(state, "auto", &pb);
-                            return Ok(pb);
+                            return Ok(stamp_sync_seq(pb));
                         }
                     }
                 }
             }
 
-            if let Some(pb) = query_system_media_platform().await {
+            if let Some(pb) = local_pb {
                 remember_external_playback(state, "auto", &pb);
-                return Ok(pb);
+                return Ok(stamp_sync_seq(pb));
             }
 
             if let Some(bridged) = try_bridge_external_dropout(state, "auto") {
-                return Ok(bridged);
+                return Ok(stamp_sync_seq(bridged));
             }
 
-            Ok(state.demo.current_state())
+            Ok(stamp_sync_seq(idle_playback_state(
+                PlaybackSource::SystemMedia,
+                "Waiting for Music",
+                "System Media",
+                None,
+                Some("Play a song in Spotify, Apple Music, or any desktop player to visualize lyrics".to_string()),
+            )))
         }
     }
 }
 
 fn remember_external_playback(state: &AppState, prefer_source: &str, pb: &PlaybackState) {
-    if pb.playback_status == PlaybackPlayState::Idle || pb.source == PlaybackSource::Demo {
+    if pb.playback_status == PlaybackPlayState::Idle {
         return;
     }
     if let Ok(mut guard) = state.last_external.lock() {
@@ -468,7 +463,6 @@ fn idle_playback_state(
     artist: &str,
     source_app: Option<&str>,
     status_message: Option<String>,
-    demo_track_count: usize,
 ) -> PlaybackState {
     PlaybackState {
         source,
@@ -486,20 +480,19 @@ fn idle_playback_state(
         timestamp_unix_ms: unix_timestamp_ms(),
         source_app: source_app.map(str::to_string),
         status_message,
-        demo_track_index: None,
-        demo_track_count,
+        sync_seq: 0,
+        timeline_authoritative: false,
     }
 }
 
 fn normalize_source(source: &str) -> Result<&'static str, String> {
     match source.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok("auto"),
-        "demo" => Ok("demo"),
         "system" | "systemmedia" | "system_media" => Ok("system"),
         "spotify" => Ok("spotify"),
         "apple_music" | "applemusic" | "apple-music" => Ok("apple_music"),
         other => Err(format!(
-            "Unsupported playback source '{other}'. Expected auto, demo, system, spotify, or apple_music."
+            "Unsupported playback source '{other}'. Expected auto, system, spotify, or apple_music."
         )),
     }
 }
@@ -520,18 +513,107 @@ pub fn run() {
             app.manage(AppState {
                 storage,
                 settings: RwLock::new(initial_settings),
-                demo: DemoPlayer::new(),
                 spotify: Arc::new(SpotifyService::new()),
                 http: OnceLock::new(),
                 app_data_dir,
                 last_external: Mutex::new(None),
             });
 
+            let app_query = app.handle().clone();
+            let app_emit = app.handle().clone();
+            let last_idle_sig = Arc::new(Mutex::new(Option::<String>::None));
+            media_windows::spawn_media_watcher(
+                move || {
+                    let state = app_query.state::<AppState>();
+                    let prefer = state
+                        .settings
+                        .read()
+                        .map(|g| g.prefer_source.clone())
+                        .unwrap_or_else(|_| "auto".to_string());
+                    match prefer.as_str() {
+                        "spotify" => None,
+                        "apple_music" => Some(true),
+                        _ => Some(false),
+                    }
+                },
+                move |maybe_pb| {
+                    let state = app_emit.state::<AppState>();
+                    let (prefer, has_spotify) = match state.settings.read() {
+                        Ok(g) => (
+                            g.prefer_source.clone(),
+                            !g.spotify_client_id.trim().is_empty() && state.spotify.has_tokens(&state.storage),
+                        ),
+                        Err(_) => ("auto".to_string(), false),
+                    };
+                    if prefer == "spotify" {
+                        return;
+                    }
+
+                    if let Some(pb) = maybe_pb {
+                        if prefer == "auto"
+                            && has_spotify
+                            && !pb.is_playing
+                            && pb.playback_status != PlaybackPlayState::Buffering
+                        {
+                            // In auto mode with Spotify PKCE connected, don't let a paused local session clobber remote Spotify Connect.
+                            return;
+                        }
+                        remember_external_playback(&state, &prefer, &pb);
+                        if let Ok(mut guard) = last_idle_sig.lock() {
+                            *guard = None;
+                        }
+                        let _ = app_emit.emit("playback-state", stamp_sync_seq(pb));
+                    } else if prefer != "auto" || !has_spotify {
+                        if let Some(bridged) = try_bridge_external_dropout(&state, &prefer) {
+                            let _ = app_emit.emit("playback-state", stamp_sync_seq(bridged));
+                        } else {
+                            let idle_key = format!("idle:{prefer}");
+                            let should_emit = last_idle_sig
+                                .lock()
+                                .map(|mut g| {
+                                    if g.as_deref() == Some(&idle_key) {
+                                        false
+                                    } else {
+                                        *g = Some(idle_key.clone());
+                                        true
+                                    }
+                                })
+                                .unwrap_or(true);
+                            if should_emit {
+                                let idle = match prefer.as_str() {
+                                    "apple_music" => idle_playback_state(
+                                        PlaybackSource::AppleMusic,
+                                        "Apple Music Not Active",
+                                        "Apple Music",
+                                        Some("Apple Music"),
+                                        Some("Open Apple Music and play a track to sync lyrics".to_string()),
+                                    ),
+                                    "system" => idle_playback_state(
+                                        PlaybackSource::SystemMedia,
+                                        "No Active Media Session",
+                                        "System Media",
+                                        None,
+                                        Some("Play music in Spotify, Apple Music, or a browser to sync".to_string()),
+                                    ),
+                                    _ => idle_playback_state(
+                                        PlaybackSource::SystemMedia,
+                                        "Waiting for Music",
+                                        "System Media",
+                                        None,
+                                        Some("Play a song in Spotify, Apple Music, or any desktop player to visualize lyrics".to_string()),
+                                    ),
+                                };
+                                let _ = app_emit.emit("playback-state", stamp_sync_seq(idle));
+                            }
+                        }
+                    }
+                },
+            );
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_playback_state,
-            control_demo_playback,
             set_playback_source,
             fetch_lyrics,
             search_lyrics,

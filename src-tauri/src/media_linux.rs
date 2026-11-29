@@ -170,8 +170,8 @@ pub fn parse_playerctl_output(raw: &str, apple_music_only: bool) -> Option<Playb
             timestamp_unix_ms: unix_timestamp_ms(),
             source_app: Some(friendly),
             status_message,
-            demo_track_index: None,
-            demo_track_count: crate::demo::DEMO_TRACK_COUNT,
+            sync_seq: 0,
+            timeline_authoritative: false,
         };
 
         let prio = player_priority(player_raw, is_playing);
@@ -379,8 +379,8 @@ mod imp {
                 timestamp_unix_ms: unix_timestamp_ms(),
                 source_app: Some(friendly),
                 status_message,
-                demo_track_index: None,
-                demo_track_count: crate::demo::DEMO_TRACK_COUNT,
+                sync_seq: 0,
+                timeline_authoritative: false,
             };
 
             let prio = player_priority(&bus, is_playing);
