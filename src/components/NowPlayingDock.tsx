@@ -1,7 +1,7 @@
 import { AudioLines, Pause, Play, Search, SkipBack, SkipForward, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
-import { getArtworkSrc, isIdlePlayback } from "../lib/tauri";
+import { isIdlePlayback } from "../lib/tauri";
 import type {
   DemoControlAction,
   PlaybackSource,
@@ -116,20 +116,12 @@ export function NowPlayingDock({
   onDemoControl,
 }: NowPlayingDockProps) {
   const [hovered, setHovered] = useState(false);
-  const [artworkFailed, setArtworkFailed] = useState(false);
   const barRef = useRef<HTMLDivElement | null>(null);
-
-  const artworkSrc = getArtworkSrc(playback);
-
-  useEffect(() => {
-    setArtworkFailed(false);
-  }, [artworkSrc]);
 
   if (isIdlePlayback(playback)) return null;
 
   const isLight = theme === "light";
   const isDemo = playback.source === "demo";
-  const showArtwork = Boolean(artworkSrc && !artworkFailed);
   const durationMs = Math.max(1000, playback.durationMs || 180000);
   const progressPct = Math.max(0, Math.min(100, (positionMs / durationMs) * 100));
 
@@ -165,18 +157,6 @@ export function NowPlayingDock({
             : "border-white/[0.08] bg-[#0a0b10]/72 text-zinc-100 shadow-black/60"
         }`}
       >
-        {showArtwork && artworkSrc && (
-          <img
-            src={artworkSrc}
-            alt={`${playback.title} cover`}
-            draggable={false}
-            onError={() => setArtworkFailed(true)}
-            className={`shrink-0 rounded-lg object-cover ring-1 ${
-              compactMode ? "h-9 w-9" : "h-10 w-10"
-            } ${isLight ? "ring-black/10" : "ring-white/10"}`}
-          />
-        )}
-
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
