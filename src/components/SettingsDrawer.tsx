@@ -24,7 +24,6 @@ import type {
   ResolvedTheme,
   SpotifyStatus,
 } from "../types/verse";
-import { getModeIcon } from "./TitleBar";
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -226,7 +225,6 @@ export function SettingsDrawer({
                   </span>
                   <div className="grid grid-cols-2 gap-1.5">
                     {VISUAL_MODES.map((m) => {
-                      const Icon = getModeIcon(m.id);
                       const active = settings.visualMode === m.id;
                       return (
                         <button
@@ -234,7 +232,7 @@ export function SettingsDrawer({
                           type="button"
                           aria-pressed={active}
                           onClick={() => onUpdateSettings({ visualMode: m.id })}
-                          className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left text-xs font-medium transition ${
+                          className={`rounded-xl border px-2.5 py-2 text-left text-xs font-medium transition ${
                             active
                               ? isLight
                                 ? "border-zinc-900 bg-zinc-900 text-white"
@@ -242,13 +240,7 @@ export function SettingsDrawer({
                               : "border-current/10 opacity-75 hover:opacity-100"
                           }`}
                         >
-                          <span className="flex items-center gap-1.5 truncate">
-                            <Icon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-                            <span className="truncate">{m.label}</span>
-                          </span>
-                          <kbd className="font-time text-[10px] opacity-60">
-                            {m.shortcut}
-                          </kbd>
+                          <span className="block truncate">{m.label}</span>
                         </button>
                       );
                     })}

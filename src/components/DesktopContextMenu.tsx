@@ -15,7 +15,6 @@ import { useEffect, useRef } from "react";
 import { VISUAL_MODES } from "../lib/modes";
 import { isTauriRuntime } from "../lib/tauri";
 import type { ResolvedTheme, VisualMode } from "../types/verse";
-import { getModeIcon } from "./TitleBar";
 
 interface DesktopContextMenuProps {
   position: { x: number; y: number } | null;
@@ -130,7 +129,6 @@ export function DesktopContextMenu({
 
       <div className="grid grid-cols-2 gap-1 px-0.5 pb-0.5">
         {VISUAL_MODES.map((m) => {
-          const Icon = getModeIcon(m.id);
           const active = visualMode === m.id;
           return (
             <button
@@ -142,7 +140,7 @@ export function DesktopContextMenu({
                 onSelectMode(m.id);
                 onClose();
               }}
-              className={`flex items-center justify-between rounded-lg px-2 py-1.5 text-[11px] transition ${
+              className={`rounded-lg px-2 py-1.5 text-left text-[11px] transition ${
                 active
                   ? isLight
                     ? "bg-zinc-900 text-white"
@@ -152,11 +150,7 @@ export function DesktopContextMenu({
                   : "text-zinc-300 hover:bg-white/10"
               }`}
             >
-              <span className="flex items-center gap-1.5 truncate">
-                <Icon className="h-3 w-3 shrink-0 opacity-80" />
-                <span className="truncate">{m.shortLabel}</span>
-              </span>
-              <kbd className="font-time text-[9px] opacity-60">{m.shortcut}</kbd>
+              <span className="block truncate">{m.label}</span>
             </button>
           );
         })}

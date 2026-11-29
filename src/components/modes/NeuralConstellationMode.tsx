@@ -455,7 +455,7 @@ class WordTextureCache {
     const fontPx = 96;
     const fontFamily =
       '"Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
-    const fontSpec = `500 ${fontPx}px ${fontFamily}`;
+    const fontSpec = `700 ${fontPx}px ${fontFamily}`;
 
     const mCtx = this.getMeasureCtx();
     let textW = text.length * fontPx * 0.58;
@@ -483,15 +483,15 @@ class WordTextureCache {
         textW > maxDrawW && maxDrawW > 0
           ? Math.max(36, Math.floor((fontPx * maxDrawW) / textW))
           : fontPx;
-      ctx.font = `500 ${drawPx}px ${fontFamily}`;
+      ctx.font = `700 ${drawPx}px ${fontFamily}`;
 
-      // Bake soft outer halo once into texture alpha so fragment shader needs only 1 tap when sharp!
-      ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
-      ctx.shadowColor = "rgba(255, 255, 255, 0.85)";
-      ctx.shadowBlur = 18;
+      // Restrained outer aura so bold letterforms remain crisp without white wash
+      ctx.fillStyle = "rgba(255, 255, 255, 0.34)";
+      ctx.shadowColor = "rgba(255, 255, 255, 0.52)";
+      ctx.shadowBlur = 9;
       ctx.fillText(text, width / 2, height / 2);
 
-      // Crisp inner letter core
+      // Crisp bold inner letter core
       ctx.shadowBlur = 0;
       ctx.fillStyle = "#ffffff";
       ctx.fillText(text, width / 2, height / 2);
@@ -1687,6 +1687,8 @@ function PitchBlackAtmosphere({
 // Cinematic 3D Camera Rig & Lightweight Post-Processing Pipeline
 // ---------------------------------------------------------------------------
 
+type NeuralCameraAngle = "closeup" | "orbital";
+
 function NeuralCameraRig({
   nodes,
   visibleSlice,
@@ -1696,6 +1698,8 @@ function NeuralCameraRig({
   focusDistRef,
   fontScale,
   motionScale,
+  cameraAngle,
+  shouldAnimate,
 }: {
   nodes: NeuralWordNodeDef[];
   visibleSlice: NeuralWordNodeDef[];
@@ -1705,6 +1709,8 @@ function NeuralCameraRig({
   focusDistRef: React.MutableRefObject<number>;
   fontScale: number;
   motionScale: number;
+  cameraAngle: NeuralCameraAngle;
+  shouldAnimate: boolean;
 }) {
   const { camera, pointer, size } = useThree();
   const desiredTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
@@ -1712,17 +1718,29 @@ function NeuralCameraRig({
   const smoothTarget = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const activePos = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const prevNodePos = useMemo(() => new THREE.Vector3(0, 0, 0), []);
+  const clusterScratch = useMemo(() => new THREE.Vector3(0, 0, 0), []);
   const initializedRef = useRef(false);
   const lastNodeIdxRef = useRef(-1);
   const targetDampRef = useRef(5.8);
   const camDampRef = useRef(4.8);
   const arcPullbackRef = useRef(0);
+  const prevAngleRef = useRef<NeuralCameraAngle>(cameraAngle);
+  const snapNextFrameRef = useRef(false);
 
   useEffect(() => {
     initializedRef.current = false;
     lastNodeIdxRef.current = -1;
     arcPullbackRef.current = 0;
   }, [nodes]);
+
+  useEffect(() => {
+    if (prevAngleRef.current !== cameraAngle) {
+      prevAngleRef.current = cameraAngle;
+      if (!shouldAnimate || motionScale === 0) {
+        snapNextFrameRef.current = true;
+      }
+    }
+  }, [cameraAngle, shouldAnimate, motionScale]);
 
   useFrame((state, dt) => {
     const safeDt = Math.min(dt, 0.05);
@@ -1741,24 +1759,42 @@ function NeuralCameraRig({
 
     if (activeNode) {
       computeDriftedPos(activeNode, t, motionScale, activePos);
-      // Prioritize exact centering on the active word rather than averaging trailing words
-      desiredTarget.copy(activePos);
+
+      if (cameraAngle === "orbital") {
+        // Wide orbital look target: average of the last 4 spawned words blended toward active word
+        desiredTarget.set(0, 0, 0);
+        let count = 0;
+        for (let i = visibleSlice.length - 1; i >= 0 && count < 4; i--) {
+          const item = visibleSlice[i];
+          if (item.index <= Math.max(spawnedIdx, activeNode.index)) {
+            computeDriftedPos(item, t, motionScale, clusterScratch);
+            desiredTarget.add(clusterScratch);
+            count++;
+          }
+        }
+        if (count > 0) {
+          desiredTarget.divideScalar(count);
+          desiredTarget.lerp(activePos, 0.72);
+        } else {
+          desiredTarget.copy(activePos);
+        }
+      } else {
+        // Close-up: center strictly on the active word rather than averaging trailing words
+        desiredTarget.copy(activePos);
+      }
 
       // Distance-adaptive intelligent camera choreography on word transition
       if (activeNode.index !== lastNodeIdxRef.current) {
         if (lastNodeIdxRef.current >= 0 && initializedRef.current) {
           const jumpDist = prevNodePos.distanceTo(activePos);
           if (jumpDist < 2.6) {
-            // Nearby consecutive word: short, silky, minimal acceleration
             targetDampRef.current = 6.5;
             camDampRef.current = 5.4;
           } else if (jumpDist < 5.0) {
-            // Medium step: smooth cinematic pan
             targetDampRef.current = 5.2;
             camDampRef.current = 4.4;
             arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.45 * motionScale);
           } else {
-            // Distant phrase leap: dramatic dolly sweep arc settling into tight close-up
             targetDampRef.current = 5.8;
             camDampRef.current = 4.6;
             arcPullbackRef.current = Math.max(arcPullbackRef.current, 1.35 * motionScale);
@@ -1784,55 +1820,95 @@ function NeuralCameraRig({
 
     arcPullbackRef.current = THREE.MathUtils.damp(arcPullbackRef.current, 0, 4.2, safeDt);
 
-    if (!initializedRef.current || smoothTarget.distanceTo(desiredTarget) > 28) {
+    const snapNow =
+      snapNextFrameRef.current ||
+      !initializedRef.current ||
+      smoothTarget.distanceTo(desiredTarget) > 28;
+
+    if (snapNow) {
       smoothTarget.copy(desiredTarget);
-      camera.position.set(
-        desiredTarget.x + 0.14,
-        desiredTarget.y + 0.08,
-        desiredTarget.z + framingDist
-      );
-      initializedRef.current = true;
     } else {
-      const td = targetDampRef.current;
+      const td = cameraAngle === "orbital" ? 3.2 : targetDampRef.current;
       smoothTarget.x = THREE.MathUtils.damp(smoothTarget.x, desiredTarget.x, td, safeDt);
       smoothTarget.y = THREE.MathUtils.damp(smoothTarget.y, desiredTarget.y, td, safeDt);
       smoothTarget.z = THREE.MathUtils.damp(smoothTarget.z, desiredTarget.z, td, safeDt);
     }
 
-    // Minimal serene breathing + gentle pointer parallax (zero distracting shake)
-    const microX =
-      motionScale > 0.001
-        ? Math.sin(t * 0.35) * 0.14 * motionScale + pointer.x * 0.16 * motionScale
-        : 0;
-    const microY =
-      motionScale > 0.001
-        ? Math.cos(t * 0.27) * 0.08 * motionScale + pointer.y * 0.10 * motionScale
-        : 0;
-    const closeZ = framingDist + arcPullbackRef.current;
+    if (cameraAngle === "orbital") {
+      // Previous wide orbital camera drift around the constellation
+      const orbitX =
+        motionScale > 0.001
+          ? Math.sin(t * 0.19) * 2.15 * motionScale + pointer.x * 0.75 * motionScale
+          : 0.9;
+      const orbitY =
+        motionScale > 0.001
+          ? Math.cos(t * 0.14) * 1.05 * motionScale + pointer.y * 0.5 * motionScale
+          : 0.35;
+      const orbitZ =
+        motionScale > 0.001
+          ? 9.2 + Math.sin(t * 0.11) * 1.15 * motionScale
+          : 9.2;
 
-    desiredCamPos.set(
-      smoothTarget.x + microX,
-      smoothTarget.y + microY,
-      smoothTarget.z + closeZ
-    );
+      desiredCamPos.set(
+        smoothTarget.x + orbitX,
+        smoothTarget.y + orbitY,
+        smoothTarget.z + orbitZ
+      );
+    } else {
+      // Minimal serene breathing + gentle pointer parallax (zero distracting shake)
+      const microX =
+        motionScale > 0.001
+          ? Math.sin(t * 0.35) * 0.14 * motionScale + pointer.x * 0.16 * motionScale
+          : 0;
+      const microY =
+        motionScale > 0.001
+          ? Math.cos(t * 0.27) * 0.08 * motionScale + pointer.y * 0.10 * motionScale
+          : 0;
+      const closeZ = framingDist + arcPullbackRef.current;
 
-    const cd = camDampRef.current;
-    camera.position.x = THREE.MathUtils.damp(camera.position.x, desiredCamPos.x, cd, safeDt);
-    camera.position.y = THREE.MathUtils.damp(camera.position.y, desiredCamPos.y, cd, safeDt);
-    camera.position.z = THREE.MathUtils.damp(camera.position.z, desiredCamPos.z, cd, safeDt);
+      desiredCamPos.set(
+        smoothTarget.x + microX,
+        smoothTarget.y + microY,
+        smoothTarget.z + closeZ
+      );
+    }
+
+    if (snapNow) {
+      camera.position.copy(desiredCamPos);
+      initializedRef.current = true;
+      snapNextFrameRef.current = false;
+    } else {
+      const cd = cameraAngle === "orbital" ? 2.8 : camDampRef.current;
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, desiredCamPos.x, cd, safeDt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, desiredCamPos.y, cd, safeDt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, desiredCamPos.z, cd, safeDt);
+    }
+
+    if (camera instanceof THREE.PerspectiveCamera) {
+      const desiredFov = cameraAngle === "orbital" ? 48 : 32;
+      const nextFov = snapNow
+        ? desiredFov
+        : THREE.MathUtils.damp(camera.fov, desiredFov, 4.5, safeDt);
+      if (Math.abs(nextFov - camera.fov) > 0.01) {
+        camera.fov = nextFov;
+        camera.updateProjectionMatrix();
+      }
+    }
+
     camera.lookAt(smoothTarget);
-
     camTargetRef.current.copy(smoothTarget);
 
     const targetFocusDist = activeNode
       ? camera.position.distanceTo(activePos)
       : camera.position.distanceTo(smoothTarget);
-    focusDistRef.current = THREE.MathUtils.damp(
-      focusDistRef.current,
-      targetFocusDist,
-      16.0,
-      safeDt
-    );
+    focusDistRef.current = snapNow
+      ? targetFocusDist
+      : THREE.MathUtils.damp(
+          focusDistRef.current,
+          targetFocusDist,
+          16.0,
+          safeDt
+        );
   });
 
   return null;
@@ -1989,6 +2065,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
   settings,
   reducedMotion,
   shouldAnimate,
+  cameraAngle,
   pausedKey,
 }: {
   nodes: NeuralWordNodeDef[];
@@ -2003,6 +2080,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
   settings: AppSettings;
   reducedMotion: boolean;
   shouldAnimate: boolean;
+  cameraAngle: NeuralCameraAngle;
   pausedKey: string;
 }) {
   const camTargetRef = useRef(new THREE.Vector3());
@@ -2020,7 +2098,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
       ? 0.65
       : 1.0;
   const motionScale = reducedMotion ? 0 : intensityMul;
-  const invalidatorKey = `${visibleSlice.length}-${settings.fontScale}-${settings.visualEffectsEnabled}-${shouldAnimate}-${pausedKey}`;
+  const invalidatorKey = `${visibleSlice.length}-${settings.fontScale}-${settings.visualEffectsEnabled}-${shouldAnimate}-${cameraAngle}-${pausedKey}`;
 
   return (
     <>
@@ -2047,6 +2125,8 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
         focusDistRef={focusDistRef}
         fontScale={settings.fontScale}
         motionScale={motionScale}
+        cameraAngle={cameraAngle}
+        shouldAnimate={shouldAnimate}
       />
 
       <PitchBlackAtmosphere
@@ -2149,6 +2229,7 @@ export default function NeuralConstellationMode({
   reducedMotion = false,
 }: NeuralConstellationModeProps) {
   const [webglReady] = useState<boolean>(() => detectWebGLSupport());
+  const [cameraAngle, setCameraAngle] = useState<NeuralCameraAngle>("closeup");
   const effectiveReducedMotion = reducedMotion || settings.reducedMotion;
   // Pause 3D render loop when window hidden, reduced-motion, or playback paused (near-zero idle compute)
   const shouldAnimate = isVisible && !effectiveReducedMotion && playback.isPlaying;
@@ -2238,9 +2319,30 @@ export default function NeuralConstellationMode({
             settings={settings}
             reducedMotion={effectiveReducedMotion}
             shouldAnimate={shouldAnimate}
+            cameraAngle={cameraAngle}
             pausedKey={shouldAnimate ? "live" : `${Math.round(positionMs)}`}
           />
         </Canvas>
+
+        {/* Camera Angle Toggle (Close-Up vs Wide Orbit) */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setCameraAngle((prev) => (prev === "closeup" ? "orbital" : "closeup"));
+          }}
+          aria-pressed={cameraAngle === "orbital"}
+          aria-label={`Switch camera angle (current: ${
+            cameraAngle === "closeup" ? "Close-Up" : "Wide Orbit"
+          })`}
+          title={`Camera: ${
+            cameraAngle === "closeup" ? "Close-Up Focus" : "Wide Orbit"
+          } (click to switch)`}
+          className="absolute top-14 right-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/55 px-3 py-1.5 text-[11px] font-medium tracking-wider text-purple-100/85 backdrop-blur-md transition hover:border-purple-400/40 hover:bg-purple-950/45 hover:text-white active:scale-95"
+        >
+          <Camera className="h-3.5 w-3.5 text-purple-300" />
+          <span>{cameraAngle === "closeup" ? "Close-Up" : "Wide Orbit"}</span>
+        </button>
       </div>
     </WebGLErrorBoundary>
   );

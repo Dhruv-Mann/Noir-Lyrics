@@ -1,128 +1,131 @@
-import { Disc3, Pause, Play, Search, SkipBack, SkipForward } from "lucide-react";
-import { useRef, useState } from "react";
-import { rgbToCss } from "../lib/colorExtract";
+import { AudioLines, Pause, Play, Search, SkipBack, SkipForward, Sparkles } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
 import { getArtworkSrc, isIdlePlayback } from "../lib/tauri";
 import type {
-  ColorPalette,
   DemoControlAction,
   PlaybackSource,
   PlaybackState,
-  PreferSource,
   ResolvedTheme,
 } from "../types/verse";
 
 interface NowPlayingDockProps {
   playback: PlaybackState;
   positionMs: number;
-  palette: ColorPalette;
   theme: ResolvedTheme;
   isIdle: boolean;
   compactMode: boolean;
   settingsOpen: boolean;
-  preferSource?: PreferSource;
-  lyricOffsetMs?: number;
-  onAdjustLyricOffset?: (deltaMs: number) => void;
   onOpenSettings?: () => void;
   onOpenLyricsSearch?: () => void;
   onDemoControl: (action: DemoControlAction, valueMs?: number) => void;
 }
 
-function SourceBadge({
+function SourceIcon({
   source,
   isLight,
 }: {
   source: PlaybackSource;
   isLight: boolean;
 }) {
-  if (source === "appleMusic") {
+  if (source === "spotify") {
     return (
-      <span
-        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
-          isLight
-            ? "border-[#fb3b5a]/25 bg-[#fb3b5a]/10 text-[#b81d3a]"
-            : "border-[#fb3b5a]/30 bg-[#fb3b5a]/15 text-[#ff8599]"
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 ${
+          isLight ? "text-emerald-700/80" : "text-emerald-400/85"
         }`}
       >
-        <span
-          className="h-1.5 w-1.5 rounded-full ring-1 ring-white/60"
-          style={{
-            backgroundColor: "#fb3b5a",
-            boxShadow: "0 0 8px rgba(251, 59, 90, 0.75)",
-          }}
+        <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="1.75" />
+        <path
+          d="M7.5 9.8c2.9-.8 6.4-.5 9 .9M8.3 12.8c2.4-.6 5.1-.4 7.3.7M9.1 15.6c1.8-.4 3.8-.3 5.4.5"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
         />
-        APPLE MUSIC
-      </span>
+      </svg>
     );
   }
 
-  if (source === "spotify") {
+  if (source === "appleMusic") {
     return (
-      <span
-        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
-          isLight
-            ? "border-emerald-600/25 bg-emerald-500/10 text-emerald-800"
-            : "border-emerald-400/25 bg-emerald-400/12 text-emerald-300"
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 ${
+          isLight ? "text-rose-600/85" : "text-rose-400/85"
         }`}
       >
-        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-        SPOTIFY LIVE
-      </span>
+        <path
+          d="M9 17.5a2.5 2.5 0 1 1-1.8-2.4V7.2l10-2.2v9.5a2.5 2.5 0 1 1-1.8-2.4V8.3l-6.4 1.4v7.8Z"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
     );
   }
 
   if (source === "systemMedia") {
     return (
-      <span
-        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
-          isLight
-            ? "border-sky-600/25 bg-sky-500/10 text-sky-800"
-            : "border-sky-400/25 bg-sky-400/12 text-sky-300"
-        }`}
-      >
-        <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]" />
-        SYSTEM MEDIA
-      </span>
+      <AudioLines
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 ${isLight ? "text-zinc-600" : "text-zinc-400"}`}
+      />
     );
   }
 
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
-        isLight
-          ? "border-amber-700/25 bg-amber-500/12 text-amber-900"
-          : "border-amber-300/25 bg-amber-300/12 text-amber-200"
-      }`}
-    >
-      <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-      DEMO MODE
-    </span>
+    <Sparkles
+      aria-hidden="true"
+      className={`h-3.5 w-3.5 ${isLight ? "text-zinc-600" : "text-zinc-400"}`}
+    />
   );
+}
+
+function getSourceTitle(source: PlaybackSource): string {
+  switch (source) {
+    case "spotify":
+      return "Spotify — Playback Settings (S)";
+    case "appleMusic":
+      return "Apple Music — Playback Settings (S)";
+    case "systemMedia":
+      return "System Media — Playback Settings (S)";
+    default:
+      return "Demo Mode — Playback Settings (S)";
+  }
 }
 
 export function NowPlayingDock({
   playback,
   positionMs,
-  palette,
   theme,
   isIdle,
   compactMode,
   settingsOpen,
-  preferSource = "auto",
-  lyricOffsetMs = 0,
-  onAdjustLyricOffset,
   onOpenSettings,
   onOpenLyricsSearch,
   onDemoControl,
 }: NowPlayingDockProps) {
   const [hovered, setHovered] = useState(false);
+  const [artworkFailed, setArtworkFailed] = useState(false);
   const barRef = useRef<HTMLDivElement | null>(null);
+
+  const artworkSrc = getArtworkSrc(playback);
+
+  useEffect(() => {
+    setArtworkFailed(false);
+  }, [artworkSrc]);
 
   if (isIdlePlayback(playback)) return null;
 
   const isLight = theme === "light";
   const isDemo = playback.source === "demo";
-  const artworkSrc = getArtworkSrc(playback);
+  const showArtwork = Boolean(artworkSrc && !artworkFailed);
   const durationMs = Math.max(1000, playback.durationMs || 180000);
   const progressPct = Math.max(0, Math.min(100, (positionMs / durationMs) * 100));
 
@@ -135,94 +138,127 @@ export function NowPlayingDock({
     onDemoControl("seek", Math.round(ratio * durationMs));
   };
 
+  const iconBtn = `rounded-full p-1.5 transition-colors ${
+    isLight
+      ? "text-zinc-600 hover:bg-black/[0.06] hover:text-zinc-950"
+      : "text-zinc-400 hover:bg-white/10 hover:text-white"
+  }`;
+
   return (
     <div
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      className={`fixed inset-x-0 bottom-4 z-30 flex justify-center px-3 transition-all duration-500 sm:bottom-6 sm:px-6 ${
+      className={`fixed inset-x-0 bottom-4 z-30 flex justify-center px-3 transition-all duration-500 sm:bottom-5 sm:px-6 ${
         shouldFade
-          ? "translate-y-2 opacity-0 pointer-events-none"
+          ? "pointer-events-none translate-y-2 opacity-0"
           : "translate-y-0 opacity-100"
       }`}
     >
       <div
-        className={`flex w-full max-w-2xl items-center gap-3 rounded-2xl border px-3.5 py-2.5 shadow-2xl backdrop-blur-2xl transition-colors sm:gap-4 sm:px-4 ${
+        className={`flex w-full max-w-lg items-center gap-3 rounded-2xl border px-3.5 py-2.5 shadow-xl backdrop-blur-xl transition-colors ${
           isLight
-            ? "border-black/10 bg-[#faf8f3]/80 text-zinc-900 shadow-black/10"
-            : "border-white/10 bg-[#0d0f15]/78 text-zinc-100 shadow-black/60"
+            ? "border-black/[0.08] bg-[#faf8f3]/80 text-zinc-900 shadow-black/10"
+            : "border-white/[0.08] bg-[#0a0b10]/72 text-zinc-100 shadow-black/60"
         }`}
       >
-        <div
-          className={`relative shrink-0 overflow-hidden rounded-xl border ${
-            compactMode ? "h-9 w-9" : "h-11 w-11"
-          } ${isLight ? "border-black/10 bg-zinc-200" : "border-white/10 bg-zinc-900"}`}
-        >
-          {artworkSrc ? (
-            <img
-              src={artworkSrc}
-              alt={`${playback.title} artwork`}
-              draggable={false}
-              className="h-full w-full object-cover"
-            />
-          ) : (
-            <div
-              className="flex h-full w-full items-center justify-center"
-              style={{
-                background: `radial-gradient(circle, ${rgbToCss(
-                  palette.accent,
-                  0.45
-                )}, ${rgbToCss(palette.dominant, 0.9)})`,
-              }}
-            >
-              <Disc3 className="h-5 w-5 text-white/75" />
-            </div>
-          )}
-        </div>
+        {showArtwork && artworkSrc && (
+          <img
+            src={artworkSrc}
+            alt={`${playback.title} cover`}
+            draggable={false}
+            onError={() => setArtworkFailed(true)}
+            className={`shrink-0 rounded-lg object-cover ring-1 ${
+              compactMode ? "h-9 w-9" : "h-10 w-10"
+            } ${isLight ? "ring-black/10" : "ring-white/10"}`}
+          />
+        )}
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <p className="truncate text-sm font-medium leading-tight">
-                  {playback.title}
-                </p>
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  title="Playback source & account settings (S)"
-                  className="hidden shrink-0 cursor-pointer transition hover:opacity-85 sm:inline-flex"
-                >
-                  <SourceBadge source={playback.source} isLight={isLight} />
-                </button>
-              </div>
+              <p className="truncate text-[13px] font-medium leading-tight">
+                {playback.title}
+              </p>
               <p
-                className={`truncate text-xs ${
-                  isLight ? "text-zinc-600" : "text-zinc-400"
+                className={`truncate text-[11px] leading-tight ${
+                  isLight ? "text-zinc-500" : "text-zinc-400"
                 }`}
               >
                 {playback.artist}
-                {isDemo && preferSource === "auto" && !compactMode && (
-                  <span className="ml-2 hidden text-[10px] opacity-60 sm:inline">
-                    · Auto-listening for Spotify / Apple Music
-                  </span>
-                )}
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              title="Playback source & account settings"
-              className="shrink-0 cursor-pointer sm:hidden"
-            >
-              <SourceBadge source={playback.source} isLight={isLight} />
-            </button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  title={getSourceTitle(playback.source)}
+                  aria-label={getSourceTitle(playback.source)}
+                  className={iconBtn}
+                >
+                  <SourceIcon source={playback.source} isLight={isLight} />
+                </button>
+              )}
+
+              {onOpenLyricsSearch && (
+                <button
+                  type="button"
+                  onClick={onOpenLyricsSearch}
+                  title="Search / Match Lyrics"
+                  aria-label="Search or match lyrics"
+                  className={iconBtn}
+                >
+                  <Search className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              {isDemo && (
+                <div className="ml-0.5 flex items-center gap-0.5 border-l border-current/10 pl-1">
+                  <button
+                    type="button"
+                    onClick={() => onDemoControl("prev")}
+                    title="Previous Demo Track (P / Left)"
+                    aria-label="Previous demo track"
+                    className={iconBtn}
+                  >
+                    <SkipBack className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDemoControl("toggle")}
+                    title={playback.isPlaying ? "Pause Demo (Space)" : "Play Demo (Space)"}
+                    aria-label={playback.isPlaying ? "Pause demo" : "Play demo"}
+                    className={`rounded-full p-1.5 transition-colors ${
+                      isLight
+                        ? "text-zinc-900 hover:bg-black/10"
+                        : "text-white hover:bg-white/12"
+                    }`}
+                  >
+                    {playback.isPlaying ? (
+                      <Pause className="h-3.5 w-3.5 fill-current" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDemoControl("next")}
+                    title="Next Demo Track (N / Right)"
+                    aria-label="Next demo track"
+                    className={iconBtn}
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="mt-1.5 flex items-center gap-2">
             <span
               className={`font-time text-[10px] ${
-                isLight ? "text-zinc-500" : "text-zinc-400"
+                isLight ? "text-zinc-500" : "text-zinc-500"
               }`}
             >
               {formatTimeMs(positionMs)}
@@ -236,130 +272,27 @@ export function NowPlayingDock({
               aria-valuemax={isDemo ? durationMs : undefined}
               aria-valuenow={isDemo ? Math.round(positionMs) : undefined}
               onClick={handleSeekClick}
-              className={`relative h-1.5 flex-1 overflow-hidden rounded-full ${
-                isDemo ? "cursor-pointer" : "cursor-default"
-              } ${isLight ? "bg-black/10" : "bg-white/12"}`}
+              className={`relative h-[3px] flex-1 overflow-hidden rounded-full transition-[height] ${
+                isDemo ? "cursor-pointer hover:h-1" : "cursor-default"
+              } ${isLight ? "bg-black/12" : "bg-white/15"}`}
             >
               <div
-                className="h-full rounded-full transition-[width] duration-150"
-                style={{
-                  width: `${progressPct}%`,
-                  background: `linear-gradient(90deg, ${rgbToCss(
-                    palette.accent,
-                    0.9
-                  )}, ${rgbToCss(palette.glow, 1)})`,
-                }}
+                className={`h-full rounded-full transition-[width] duration-150 ${
+                  isLight ? "bg-zinc-900/80" : "bg-white/85"
+                }`}
+                style={{ width: `${progressPct}%` }}
               />
             </div>
 
             <span
               className={`font-time text-[10px] ${
-                isLight ? "text-zinc-500" : "text-zinc-400"
+                isLight ? "text-zinc-500" : "text-zinc-500"
               }`}
             >
               {formatTimeMs(durationMs)}
             </span>
           </div>
         </div>
-
-        {!compactMode && onAdjustLyricOffset && (
-          <div
-            className={`flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 py-0.5 ${
-              isLight
-                ? "border-black/10 bg-black/[0.04] text-zinc-700"
-                : "border-white/10 bg-white/[0.05] text-zinc-300"
-            }`}
-            title="Fine-tune lyric sync (- / + keys)"
-          >
-            <button
-              type="button"
-              onClick={() => onAdjustLyricOffset(-100)}
-              aria-label="Delay lyrics by 100ms"
-              title="Delay lyrics (-0.1s)"
-              className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
-                isLight ? "hover:bg-black/10" : "hover:bg-white/12"
-              }`}
-            >
-              -
-            </button>
-            <span className="font-time min-w-[3.1rem] text-center text-[10px] opacity-80">
-              {(lyricOffsetMs ?? 0) > 0 ? "+" : ""}
-              {((lyricOffsetMs ?? 0) / 1000).toFixed(1)}s
-            </span>
-            <button
-              type="button"
-              onClick={() => onAdjustLyricOffset(100)}
-              aria-label="Advance lyrics by 100ms"
-              title="Advance lyrics (+0.1s)"
-              className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
-                isLight ? "hover:bg-black/10" : "hover:bg-white/12"
-              }`}
-            >
-              +
-            </button>
-          </div>
-        )}
-
-        {onOpenLyricsSearch && (
-          <button
-            type="button"
-            onClick={onOpenLyricsSearch}
-            title="Search / Match Lyrics"
-            aria-label="Search or match lyrics"
-            className={`shrink-0 rounded-full p-2 transition-colors ${
-              isLight
-                ? "text-zinc-700 hover:bg-black/8"
-                : "text-zinc-300 hover:bg-white/12"
-            }`}
-          >
-            <Search className="h-3.5 w-3.5" />
-          </button>
-        )}
-
-        {isDemo && (
-          <div className="flex shrink-0 items-center gap-1 border-l border-current/10 pl-2">
-            <button
-              type="button"
-              onClick={() => onDemoControl("prev")}
-              title="Previous Demo Track (P / Left)"
-              className={`rounded-full p-1.5 transition-colors ${
-                isLight
-                  ? "text-zinc-700 hover:bg-black/8"
-                  : "text-zinc-300 hover:bg-white/12"
-              }`}
-            >
-              <SkipBack className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onDemoControl("toggle")}
-              title={playback.isPlaying ? "Pause Demo (Space)" : "Play Demo (Space)"}
-              className={`rounded-full p-2 transition-colors ${
-                isLight
-                  ? "bg-zinc-900 text-white hover:bg-zinc-800"
-                  : "bg-white text-zinc-950 hover:bg-zinc-200"
-              }`}
-            >
-              {playback.isPlaying ? (
-                <Pause className="h-3.5 w-3.5 fill-current" />
-              ) : (
-                <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => onDemoControl("next")}
-              title="Next Demo Track (N / Right)"
-              className={`rounded-full p-1.5 transition-colors ${
-                isLight
-                  ? "text-zinc-700 hover:bg-black/8"
-                  : "text-zinc-300 hover:bg-white/12"
-              }`}
-            >
-              <SkipForward className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
       </div>
     </div>
   );

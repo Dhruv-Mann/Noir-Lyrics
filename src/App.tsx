@@ -63,7 +63,6 @@ export function App() {
     osReducedMotion,
     effectiveReducedMotion,
     updateSettings,
-    adjustLyricOffset,
     setVisualMode,
     toggleTheme,
     toggleAlwaysOnTop,
@@ -371,7 +370,6 @@ export function App() {
       <TitleBar
         visualMode={settings.visualMode}
         theme={resolvedTheme}
-        palette={palette}
         isIdle={isIdle}
         isWindowFocused={isWindowFocused}
         isMaximized={isMaximized}
@@ -399,14 +397,10 @@ export function App() {
       <NowPlayingDock
         playback={playback}
         positionMs={positionMs}
-        palette={palette}
         theme={resolvedTheme}
         isIdle={isIdle}
         compactMode={settings.compactMode}
         settingsOpen={settingsOpen}
-        preferSource={settings.preferSource}
-        lyricOffsetMs={settings.lyricOffsetMs}
-        onAdjustLyricOffset={adjustLyricOffset}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenLyricsSearch={() => setLyricsSearchOpen(true)}
         onDemoControl={(action, valueMs) => void demoControl(action, valueMs)}
