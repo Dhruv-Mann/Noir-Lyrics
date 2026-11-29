@@ -16,9 +16,18 @@ use models::{
 use reqwest::Client;
 use spotify::SpotifyService;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 use storage::Storage;
 use tauri::{AppHandle, Manager, State};
+
+const SESSION_DROPOUT_GRACE_MS: u128 = 1500;
+
+pub struct LastExternalPlayback {
+    pub prefer_source: String,
+    pub state: PlaybackState,
+    pub captured_at: Instant,
+}
 
 pub struct AppState {
     pub storage: Arc<Storage>,
@@ -27,6 +36,7 @@ pub struct AppState {
     pub spotify: Arc<SpotifyService>,
     http: OnceLock<Client>,
     pub app_data_dir: PathBuf,
+    pub last_external: Mutex<Option<LastExternalPlayback>>,
 }
 
 impl AppState {
@@ -75,6 +85,9 @@ async fn set_playback_source(
         guard.clone()
     };
     state.storage.save_settings(&updated)?;
+    if let Ok(mut guard) = state.last_external.lock() {
+        *guard = None;
+    }
     resolve_playback_state(&state).await
 }
 
@@ -294,7 +307,11 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
         }
         "apple_music" => {
             if let Some(pb) = query_apple_music_platform().await {
+                remember_external_playback(state, "apple_music", &pb);
                 return Ok(pb);
+            }
+            if let Some(bridged) = try_bridge_external_dropout(state, "apple_music") {
+                return Ok(bridged);
             }
             let hint = if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
                 "Open Apple Music and play a track to sync lyrics"
@@ -312,7 +329,11 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
         }
         "system" => {
             if let Some(pb) = query_system_media_platform().await {
+                remember_external_playback(state, "system", &pb);
                 return Ok(pb);
+            }
+            if let Some(bridged) = try_bridge_external_dropout(state, "system") {
+                return Ok(bridged);
             }
             Ok(idle_playback_state(
                 PlaybackSource::SystemMedia,
@@ -338,6 +359,7 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
                         .await
                     {
                         if pb.is_playing {
+                            remember_external_playback(state, "auto", &pb);
                             return Ok(pb);
                         }
                     }
@@ -345,12 +367,55 @@ async fn resolve_playback_state(state: &AppState) -> Result<PlaybackState, Strin
             }
 
             if let Some(pb) = query_system_media_platform().await {
+                remember_external_playback(state, "auto", &pb);
                 return Ok(pb);
+            }
+
+            if let Some(bridged) = try_bridge_external_dropout(state, "auto") {
+                return Ok(bridged);
             }
 
             Ok(state.demo.current_state())
         }
     }
+}
+
+fn remember_external_playback(state: &AppState, prefer_source: &str, pb: &PlaybackState) {
+    if pb.playback_status == PlaybackPlayState::Idle || pb.source == PlaybackSource::Demo {
+        return;
+    }
+    if let Ok(mut guard) = state.last_external.lock() {
+        *guard = Some(LastExternalPlayback {
+            prefer_source: prefer_source.to_string(),
+            state: pb.clone(),
+            captured_at: Instant::now(),
+        });
+    }
+}
+
+fn try_bridge_external_dropout(state: &AppState, prefer_source: &str) -> Option<PlaybackState> {
+    let guard = state.last_external.lock().ok()?;
+    let cached = guard.as_ref()?;
+    if cached.prefer_source != prefer_source {
+        return None;
+    }
+    let elapsed_ms = cached.captured_at.elapsed().as_millis();
+    if elapsed_ms > SESSION_DROPOUT_GRACE_MS {
+        return None;
+    }
+
+    let mut bridged = cached.state.clone();
+    if bridged.is_playing {
+        let adv = elapsed_ms as u64;
+        bridged.position_ms = if bridged.duration_ms > 0 {
+            bridged.position_ms.saturating_add(adv).min(bridged.duration_ms)
+        } else {
+            bridged.position_ms.saturating_add(adv)
+        };
+    }
+    bridged.sample_age_ms = 0;
+    bridged.timestamp_unix_ms = unix_timestamp_ms();
+    Some(bridged)
 }
 
 async fn query_system_media_platform() -> Option<PlaybackState> {
@@ -459,6 +524,7 @@ pub fn run() {
                 spotify: Arc::new(SpotifyService::new()),
                 http: OnceLock::new(),
                 app_data_dir,
+                last_external: Mutex::new(None),
             });
 
             Ok(())
