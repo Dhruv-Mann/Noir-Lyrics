@@ -18,6 +18,7 @@ import {
   getSpotifyStatus,
   getSystemTheme,
   isIdlePlayback,
+  isTauriRuntime,
   isWindowFullscreen,
   isWindowMaximized,
   listenPlaybackStateChanged,
@@ -710,28 +711,49 @@ export function useVerseSession(): VerseSession {
 
     async function init() {
       try {
-        const [loadedSettings, status, caps, initialPlayback, initialOsTheme, initialMax] =
-          await Promise.all([
-            getSettings(),
-            getSpotifyStatus(),
-            getPlatformCapabilities(),
-            getPlaybackState(),
-            getSystemTheme(),
-            isWindowMaximized(),
-          ]);
+        const [
+          loadedSettings,
+          status,
+          caps,
+          initialPlayback,
+          initialOsTheme,
+          initialMax,
+          initialFullscreen,
+        ] = await Promise.all([
+          getSettings(),
+          getSpotifyStatus(),
+          getPlatformCapabilities(),
+          getPlaybackState(),
+          getSystemTheme(),
+          isWindowMaximized(),
+          isWindowFullscreen(),
+        ]);
         if (cancelled) return;
-        setSettings(loadedSettings);
+        const inTauri = isTauriRuntime();
+        const startupSettings =
+          inTauri && loadedSettings.compactMode
+            ? { ...loadedSettings, compactMode: false }
+            : loadedSettings;
+        setSettings(startupSettings);
+        if (inTauri && loadedSettings.compactMode) {
+          void saveSettings(startupSettings);
+        }
         setSpotifyStatus(status);
         setCapabilities(caps);
         setOsTheme(initialOsTheme);
         setIsMaximized(initialMax);
+        setIsFullscreen(inTauri ? true : initialFullscreen);
         const mySeq = ++pollSeqRef.current;
         applyPlaybackState(initialPlayback, true, undefined, mySeq);
 
-        if (loadedSettings.alwaysOnTop) {
+        if (startupSettings.alwaysOnTop) {
           void setWindowAlwaysOnTop(true);
         }
-        if (loadedSettings.compactMode) {
+        if (inTauri) {
+          if (!initialFullscreen) {
+            void setWindowFullscreen(true);
+          }
+        } else if (startupSettings.compactMode) {
           void setWindowSize(460, 280);
         }
 

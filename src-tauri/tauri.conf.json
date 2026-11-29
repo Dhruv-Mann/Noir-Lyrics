@@ -23,7 +23,7 @@
         "transparent": false,
         "shadow": true,
         "alwaysOnTop": false,
-        "fullscreen": false,
+        "fullscreen": true,
         "backgroundColor": "#06070a"
       }
     ],
