@@ -353,9 +353,9 @@ pub(crate) fn synthesize_proportional_words(
         return Vec::new();
     }
 
-    // Natural singing cadence (~280ms/word, clamped 850ms–3.2s) so words in line-synced LRC tracks
-    // align tightly with vocals instead of trailing seconds behind the playback time bar.
-    let estimated_sung_span = (tokens.len() as u64).saturating_mul(280).clamp(850, 3_200);
+    // Natural singing cadence (~230ms/word, clamped 650ms–2.5s) so words in line-synced LRC tracks
+    // align tightly with vocals instead of trailing behind the playback time bar.
+    let estimated_sung_span = (tokens.len() as u64).saturating_mul(230).clamp(650, 2_500);
     let synth_end_ms = line_end_ms.min(line_time_ms.saturating_add(estimated_sung_span));
     let total_span = synth_end_ms.saturating_sub(line_time_ms);
 

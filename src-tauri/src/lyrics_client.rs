@@ -111,6 +111,17 @@ struct NeteaseLyricBlock {
 
 /// Fetches lyrics across SQLite cache -> LyricsPlus + Karalyr + Clean LRCLIB -> NetEase,
 /// ranking Word-Synced > Line-Synced > Plain > Instrumental.
+fn duration_matches_track(res: &LyricsResult, duration_ms: Option<u64>) -> bool {
+    let Some(track_ms) = duration_ms.filter(|&d| d >= 30_000) else {
+        return true;
+    };
+    if res.synced_lines.len() < 4 {
+        return true;
+    }
+    let last_end_ms = res.synced_lines.last().map(|l| l.end_ms).unwrap_or(0);
+    last_end_ms <= track_ms.saturating_add(25_000) && last_end_ms >= track_ms / 3
+}
+
 pub async fn fetch_lyrics(
     http: &Client,
     storage: &Storage,
@@ -131,7 +142,15 @@ pub async fn fetch_lyrics(
     let cache_key = build_cache_key(raw_title, raw_artist);
     if !force_refresh {
         if let Ok(Some(cached)) = storage.get_cached_lyrics(&cache_key) {
-            return cached;
+            if duration_matches_track(&cached, duration_ms) {
+                return cached;
+            }
+            eprintln!(
+                "[VERSE][LYRICS] Cached lyrics for '{}' failed duration check (track={:?}ms, end={}ms); re-fetching",
+                raw_title,
+                duration_ms,
+                cached.synced_lines.last().map(|l| l.end_ms).unwrap_or(0),
+            );
         }
     }
 
@@ -182,11 +201,17 @@ pub async fn fetch_lyrics(
     let mut best: Option<(i32, LyricsResult)> = None;
     while let Some(maybe_cand) = rx.recv().await {
         if let Some(cand) = maybe_cand {
-            let score = quality_rank(&cand);
-            if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
-                best = Some((score, cand));
+            let base_score = quality_rank(&cand);
+            let matches_dur = duration_matches_track(&cand, duration_ms);
+            let rank = if matches_dur {
+                base_score
+            } else {
+                base_score.saturating_sub(50)
+            };
+            if best.as_ref().is_none_or(|(b_score, _)| rank > *b_score) {
+                best = Some((rank, cand));
             }
-            if score >= 100 {
+            if base_score >= 100 && matches_dur {
                 h1.abort();
                 h2.abort();
                 h3.abort();

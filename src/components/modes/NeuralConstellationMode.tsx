@@ -56,7 +56,7 @@ export interface NeuralConstellationModeProps {
 const RETENTION_MS = 4500; // concise lingering window so surrounding words stay uncluttered
 const FADE_SPAN_MS = 1800; // smooth atmospheric tail fade-out
 const MAX_VISIBLE_WORDS = 5; // extreme focus: active word + small cluster of 4 surrounding words
-const PREWARM_AHEAD_WORDS = 2; // pre-mount & upload textures silently before vocal onset (0ms stutter)
+const PREWARM_AHEAD_WORDS = 6; // pre-mount & upload textures ~2-3s before vocal onset (0ms stutter)
 const MAX_CONNECTIONS = 45; // capacity of batched curved energy filaments
 const CONN_SEGMENTS = 14; // smooth quadratic Bezier segments (low vertex count)
 const MAX_SYNAPTIC_BEADS = 180; // luminous nodes along connections
@@ -695,10 +695,10 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
     const ageMs = Math.max(0, nowMs - node.timeMs);
     const isActive = activeIdxRef.current === node.index;
     const targetActive = isActive ? 1 : 0;
-    if (isActive && ageMs < 40 && activeMixRef.current < 0.72) {
-      activeMixRef.current = 0.72;
+    if (isActive && ageMs < 40 && activeMixRef.current < 0.88) {
+      activeMixRef.current = 0.88;
     }
-    const lerpRate = isActive ? 32 : 8;
+    const lerpRate = isActive ? 40 : 8;
     activeMixRef.current = THREE.MathUtils.damp(
       activeMixRef.current,
       targetActive,
@@ -706,7 +706,7 @@ const NeuralWordMesh = memo(function NeuralWordMesh({
       safeDt
     );
 
-    const birthT = Math.min(1, ageMs / 55);
+    const birthT = Math.min(1, ageMs / 28);
     const c1 = 1.45;
     const c3 = c1 + 1;
     const birthEase =
@@ -1787,15 +1787,15 @@ function NeuralCameraRig({
         if (lastNodeIdxRef.current >= 0 && initializedRef.current) {
           const jumpDist = prevNodePos.distanceTo(activePos);
           if (jumpDist < 2.6) {
-            targetDampRef.current = 16.0;
-            camDampRef.current = 13.0;
+            targetDampRef.current = 22.0;
+            camDampRef.current = 18.0;
           } else if (jumpDist < 5.0) {
-            targetDampRef.current = 13.5;
-            camDampRef.current = 10.5;
+            targetDampRef.current = 20.0;
+            camDampRef.current = 16.0;
             arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.16 * motionScale);
           } else {
-            targetDampRef.current = 12.0;
-            camDampRef.current = 9.5;
+            targetDampRef.current = 18.0;
+            camDampRef.current = 14.0;
             arcPullbackRef.current = Math.max(arcPullbackRef.current, 0.42 * motionScale);
           }
         }

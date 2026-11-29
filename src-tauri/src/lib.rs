@@ -493,6 +493,26 @@ fn normalize_source(source: &str) -> Result<&'static str, String> {
     }
 }
 
+fn current_install_stamp() -> String {
+    let build_stamp = option_env!("VERSE_BUILD_STAMP").unwrap_or("dev");
+    let (exe_size, exe_mtime_nanos) = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| {
+            let size = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (size, mtime)
+        })
+        .unwrap_or((0, 0));
+
+    format!("{build_stamp}:{exe_size}:{exe_mtime_nanos}")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -504,6 +524,12 @@ pub fn run() {
                 .map_err(|e| format!("Failed to resolve Tauri app_data_dir: {e}"))?;
             let db_path = storage::db_path_in_dir(&app_data_dir);
             let storage = Arc::new(Storage::new(db_path)?);
+            let install_stamp = current_install_stamp();
+            if let Ok(true) = storage.sync_install_stamp(&install_stamp) {
+                eprintln!(
+                    "[VERSE][STORAGE] New executable detected; cleared previous install lyrics cache & settings."
+                );
+            }
             let initial_settings = storage.load_settings()?;
 
             app.manage(AppState {

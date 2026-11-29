@@ -24,6 +24,7 @@ struct TimelineTracker {
     ignored_stale_timestamp: Option<i64>,
     track_started_at: Instant,
     startup_calibration_active: bool,
+    awaiting_audio_start: bool,
     observed_at: Instant,
     was_playing: bool,
     regression_streak: u8,
@@ -31,9 +32,9 @@ struct TimelineTracker {
 }
 
 /// Resolves GSMTC timeline position and returns `(resolved_pos_ms, resolved_status, timeline_authoritative)`:
-/// 1. On track transition / new-song start, rejects stale `LastUpdatedTime` deltas (`== prev_ts` or `> 1800ms`) so songs never jump ahead, while advancing monotonically 1:1 instead of freezing at 0ms.
-/// 2. Allows instant forward catch-up during the first 5s while ignoring routine SMTC quantization/bridge lag (< 1200ms), only pulling backward on real >= 1.2s buffer stalls or restarts.
-/// 3. Honors `Buffering` (`Changing`), Pause/Resume, and confirmed restarts without double-counting deltas or letting stale timestamps spike ahead.
+/// 1. On track transition / restart at `<= 250ms`, enters `awaiting_audio_start` (`Buffering`) until audio actually moves (`raw_pos_ms > 250`), preventing synthetic advance during dead-Wi-Fi stalls.
+/// 2. Rejects stale `LastUpdatedTime` deltas (`== prev_ts` or `> 1800ms`) so songs never jump ahead, while advancing monotonically 1:1 after audio starts.
+/// 3. Allows instant forward catch-up during the first 5s while ignoring routine SMTC quantization/bridge lag (< 1200ms), and recovers cleanly from steady-state stalls/restarts.
 #[cfg(any(target_os = "windows", test))]
 fn resolve_timeline_position(
     tracker: &mut Option<TimelineTracker>,
@@ -48,6 +49,7 @@ fn resolve_timeline_position(
     const STARTUP_CALIBRATION_MS: u64 = 5_000;
     const STARTUP_MAX_FRESH_DELTA_MS: u64 = 1_800;
     const STARTUP_QUANTIZED_JITTER_MS: u64 = 1_200;
+    const AUDIO_START_MOTION_THRESHOLD_MS: u64 = 250;
 
     let clamp_end = |pos: u64| if end_ms > 0 { pos.min(end_ms) } else { pos };
     let safe_delta = winrt_delta_ms.filter(|&d| d < 3_600_000);
@@ -55,11 +57,15 @@ fn resolve_timeline_position(
 
     if raw_status != PlaybackPlayState::Playing {
         let same_track_prev = tracker.as_ref().filter(|p| p.track_id == track_id);
-        let state_changed = same_track_prev.is_none_or(|p| p.was_playing);
+        let state_changed = same_track_prev.is_none_or(|p| p.was_playing || p.awaiting_audio_start);
         let track_started_at = same_track_prev.map_or(now, |p| p.track_started_at);
         let startup_calibration_active = same_track_prev
             .map_or(raw_pos_ms <= STARTUP_CALIBRATION_MS, |p| {
                 p.startup_calibration_active
+            });
+        let awaiting_audio_start = same_track_prev
+            .map_or(raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS && end_ms > 0, |p| {
+                p.awaiting_audio_start
             });
         let ignored_stale_timestamp = same_track_prev
             .and_then(|p| p.ignored_stale_timestamp)
@@ -76,16 +82,20 @@ fn resolve_timeline_position(
             })
             .unwrap_or(raw_pos_ms);
 
-        let preserved = match same_track_prev {
-            // Mid-track transient 0ms dip while buffering/pausing -> hold previous position.
-            Some(prev) if pause_est > 1500 && raw_pos_ms < 500 && prev.last_pos_ms > 1500 => {
-                pause_est
+        let preserved = if same_track_prev.is_some_and(|p| p.awaiting_audio_start) && raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS {
+            raw_pos_ms
+        } else {
+            match same_track_prev {
+                // Mid-track transient 0ms dip while buffering/pausing -> hold previous position.
+                Some(prev) if pause_est > 1500 && raw_pos_ms < 500 && prev.last_pos_ms > 1500 => {
+                    pause_est
+                }
+                // Normal pause/buffer: don't snap backwards to an older quantized raw_pos_ms (< 2.5s behind).
+                Some(_) if pause_est > raw_pos_ms && pause_est.saturating_sub(raw_pos_ms) < 2500 => {
+                    pause_est
+                }
+                _ => clamp_end(raw_pos_ms),
             }
-            // Normal pause/buffer: don't snap backwards to an older quantized raw_pos_ms (< 2.5s behind).
-            Some(_) if pause_est > raw_pos_ms && pause_est.saturating_sub(raw_pos_ms) < 2500 => {
-                pause_est
-            }
-            _ => clamp_end(raw_pos_ms),
         };
         let pos = clamp_end(preserved);
         *tracker = Some(TimelineTracker {
@@ -96,6 +106,7 @@ fn resolve_timeline_position(
             ignored_stale_timestamp,
             track_started_at,
             startup_calibration_active,
+            awaiting_audio_start,
             observed_at: now,
             was_playing: false,
             regression_streak: 0,
@@ -110,6 +121,8 @@ fn resolve_timeline_position(
     let mut authoritative = false;
     let mut next_track_started_at: Instant;
     let mut next_startup_active: bool;
+    let mut next_awaiting_audio_start = false;
+    let mut resolved_status = PlaybackPlayState::Playing;
     let mut next_ignored_stale: Option<i64> = None;
 
     let pos = match tracker.as_ref() {
@@ -139,7 +152,41 @@ fn resolve_timeline_position(
                 prev.ignored_stale_timestamp
             };
 
-            if !prev.was_playing {
+            if prev.awaiting_audio_start {
+                let is_carryover = prev.ignored_stale_timestamp.is_some()
+                    && last_updated_100ns == prev.ignored_stale_timestamp
+                    && raw_pos_ms > 5_000;
+                if raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS || is_carryover {
+                    next_awaiting_audio_start = true;
+                    next_track_started_at = now;
+                    next_startup_active = true;
+                    resolved_status = PlaybackPlayState::Buffering;
+                    if is_carryover {
+                        next_ignored_stale = prev.ignored_stale_timestamp;
+                        0
+                    } else {
+                        raw_pos_ms
+                    }
+                } else {
+                    // First real audio movement (> 250ms and not Track A carryover): unlock clock authoritatively.
+                    next_awaiting_audio_start = false;
+                    next_track_started_at = now;
+                    next_startup_active = true;
+                    authoritative = true;
+                    let valid_delta = if last_updated_100ns != next_ignored_stale {
+                        safe_delta
+                            .filter(|&d| d <= STARTUP_MAX_FRESH_DELTA_MS)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let started_pos = raw_pos_ms.saturating_add(valid_delta);
+                    eprintln!(
+                        "[VERSE][SYNC][media_windows] Audio start detected on '{track_id}': raw={raw_pos_ms}ms, delta={valid_delta}ms -> {started_pos}ms"
+                    );
+                    started_pos
+                }
+            } else if !prev.was_playing {
                 // Resuming from Pause/Buffering: NEVER add stale LastUpdatedTime delta from before the pause!
                 next_startup_active = within_startup_window;
                 authoritative = true;
@@ -241,6 +288,7 @@ fn resolve_timeline_position(
                     && raw_pos_ms.saturating_add(1500) < prev.raw_pos_ms;
 
                 let is_backward_jump = raw_pos_ms.saturating_add(1800) < prev.raw_pos_ms
+                    || (winrt_timestamp_changed && candidate.saturating_add(1_800) < prev_est)
                     || (prev.last_pos_ms > 4500
                         && candidate.saturating_add(2400) < prev_est
                         && raw_pos_ms < prev.raw_pos_ms);
@@ -279,7 +327,13 @@ fn resolve_timeline_position(
                             next_startup_active = true;
                         }
                         authoritative = true;
-                        adjusted
+                        if raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS && end_ms > 0 {
+                            next_awaiting_audio_start = true;
+                            resolved_status = PlaybackPlayState::Buffering;
+                            0
+                        } else {
+                            adjusted
+                        }
                     } else {
                         next_pending_backward = Some(PendingBackwardSeek {
                             raw_pos_ms,
@@ -314,18 +368,25 @@ fn resolve_timeline_position(
             authoritative = true;
             next_track_started_at = now;
 
-            let resolved = if had_prev_track || raw_pos_ms <= STARTUP_CALIBRATION_MS {
+            let same_as_prev_ts = last_updated_100ns.is_some()
+                && last_updated_100ns == prev_last_updated_100ns;
+            let is_carryover = had_prev_track && same_as_prev_ts && raw_pos_ms > 5_000;
+
+            let resolved = if (raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS || is_carryover) && end_ms > 0 {
                 next_startup_active = true;
-                let same_as_prev_ts = last_updated_100ns.is_some()
-                    && last_updated_100ns == prev_last_updated_100ns;
+                next_awaiting_audio_start = true;
+                resolved_status = PlaybackPlayState::Buffering;
                 let stale_delta = safe_delta.is_some_and(|d| d > STARTUP_MAX_FRESH_DELTA_MS);
                 if same_as_prev_ts || stale_delta {
                     next_ignored_stale = last_updated_100ns;
-                    if had_prev_track && same_as_prev_ts && raw_pos_ms > 5_000 {
-                        0
-                    } else {
-                        raw_pos_ms
-                    }
+                }
+                0
+            } else if had_prev_track || raw_pos_ms <= STARTUP_CALIBRATION_MS {
+                next_startup_active = true;
+                let stale_delta = safe_delta.is_some_and(|d| d > STARTUP_MAX_FRESH_DELTA_MS);
+                if same_as_prev_ts || stale_delta {
+                    next_ignored_stale = last_updated_100ns;
+                    raw_pos_ms
                 } else if let Some(d) = safe_delta {
                     raw_pos_ms.saturating_add(d)
                 } else {
@@ -340,8 +401,9 @@ fn resolve_timeline_position(
             };
 
             eprintln!(
-                "[VERSE][SYNC][media_windows] Track transition -> '{track_id}': raw={raw_pos_ms}ms, delta={winrt_delta_ms:?}ms, stale_ignored={}, resolved={resolved}ms",
-                next_ignored_stale.is_some()
+                "[VERSE][SYNC][media_windows] Track transition -> '{track_id}': raw={raw_pos_ms}ms, delta={winrt_delta_ms:?}ms, stale_ignored={}, awaiting_audio={}, resolved={resolved}ms",
+                next_ignored_stale.is_some(),
+                next_awaiting_audio_start
             );
             resolved
         }
@@ -362,12 +424,13 @@ fn resolve_timeline_position(
         ignored_stale_timestamp: next_ignored_stale,
         track_started_at: next_track_started_at,
         startup_calibration_active: next_startup_active,
+        awaiting_audio_start: next_awaiting_audio_start,
         observed_at: now,
-        was_playing: true,
+        was_playing: resolved_status == PlaybackPlayState::Playing,
         regression_streak: next_streak,
         pending_backward: next_pending_backward,
     });
-    (clamped, PlaybackPlayState::Playing, authoritative)
+    (clamped, resolved_status, authoritative)
 }
 
 #[cfg(target_os = "windows")]
@@ -636,7 +699,7 @@ mod imp {
             .ok()
             .filter(|s| !s.is_empty());
 
-        if title.is_empty() && artist.is_empty() {
+        if title.is_empty() {
             return Ok(None);
         }
 
@@ -913,12 +976,16 @@ mod imp {
                     }
 
                     // Wake immediately (<1ms) on any WinRT session/timeline/playback event,
-                    // confirm pending backward restarts in 80ms, or run a 450ms safety check.
-                    let has_pending_backward = TIMELINE_TRACKER
+                    // confirm pending backward restarts or initial audio start in 80ms, or run a 450ms safety check.
+                    let has_fast_wake = TIMELINE_TRACKER
                         .lock()
                         .ok()
-                        .is_some_and(|g| g.as_ref().is_some_and(|t| t.pending_backward.is_some()));
-                    let wait_ms = if has_pending_backward { 80 } else { 450 };
+                        .is_some_and(|g| {
+                            g.as_ref().is_some_and(|t| {
+                                t.pending_backward.is_some() || t.awaiting_audio_start
+                            })
+                        });
+                    let wait_ms = if has_fast_wake { 80 } else { 450 };
                     let _ = rx.recv_timeout(Duration::from_millis(wait_ms));
                     while rx.try_recv().is_ok() {}
                 }
@@ -1133,7 +1200,7 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        // Track begins at 0ms
+        // Track begins at 0ms -> Zero-Motion Guard holds at 0ms / Buffering until audio moves > 250ms.
         let (p0, st0, auth0) = resolve_timeline_position(
             &mut tracker,
             "track-a",
@@ -1145,21 +1212,38 @@ mod tests {
             t0,
         );
         assert_eq!(p0, 0);
-        assert_eq!(st0, PlaybackPlayState::Playing);
+        assert_eq!(st0, PlaybackPlayState::Buffering);
         assert!(auth0);
 
-        // 1000ms later, player emits Position=0 + LastUpdatedTime=NOW (winrt_delta=0)
-        let (p1, _, _) = resolve_timeline_position(
+        // First real audio movement (300ms) unlocks playback clock.
+        let t_start = t0 + Duration::from_millis(300);
+        let (p_start, st_start, auth_start) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
-            0,
+            300,
+            200_000,
+            Some(0),
+            Some(2000),
+            t_start,
+        );
+        assert_eq!(p_start, 300);
+        assert_eq!(st_start, PlaybackPlayState::Playing);
+        assert!(auth_start);
+
+        // 1000ms later, player emits Position=300 + LastUpdatedTime=NOW (winrt_delta=0) -> stays monotonic at 1300ms.
+        let (p1, st1, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Playing,
+            300,
             200_000,
             Some(0),
             Some(10_001_000),
-            t0 + Duration::from_millis(1000),
+            t_start + Duration::from_millis(1000),
         );
-        assert_eq!(p1, 1000);
+        assert_eq!(st1, PlaybackPlayState::Playing);
+        assert_eq!(p1, 1300);
     }
 
     #[test]
@@ -1232,7 +1316,7 @@ mod tests {
         );
         assert_eq!(p_glitch1, 40_200);
 
-        let (p_confirmed, _, conf_auth) = resolve_timeline_position(
+        let (p_confirmed, st_confirmed, conf_auth) = resolve_timeline_position(
             &mut tracker,
             "track-a",
             PlaybackPlayState::Playing,
@@ -1242,8 +1326,24 @@ mod tests {
             Some(6000),
             t0 + Duration::from_millis(1020),
         );
-        assert_eq!(p_confirmed, 220);
+        assert_eq!(p_confirmed, 0);
+        assert_eq!(st_confirmed, PlaybackPlayState::Buffering);
         assert!(conf_auth);
+
+        // First audio motion after restart unlocks playback smoothly.
+        let (p_started, st_started, start_auth) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Playing,
+            320,
+            200_000,
+            Some(20),
+            Some(7000),
+            t0 + Duration::from_millis(1340),
+        );
+        assert_eq!(p_started, 340);
+        assert_eq!(st_started, PlaybackPlayState::Playing);
+        assert!(start_auth);
     }
 
     #[test]
@@ -1372,7 +1472,7 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        let (p0, _, _) = resolve_timeline_position(
+        let (p0, st0, auth0) = resolve_timeline_position(
             &mut tracker,
             "track-fresh",
             PlaybackPlayState::Playing,
@@ -1383,6 +1483,23 @@ mod tests {
             t0,
         );
         assert_eq!(p0, 0);
+        assert_eq!(st0, PlaybackPlayState::Buffering);
+        assert!(auth0);
+
+        let t_start = t0 + Duration::from_millis(300);
+        let (p_start, st_start, auth_start) = resolve_timeline_position(
+            &mut tracker,
+            "track-fresh",
+            PlaybackPlayState::Playing,
+            300,
+            200_000,
+            Some(0),
+            Some(1500),
+            t_start,
+        );
+        assert_eq!(p_start, 300);
+        assert_eq!(st_start, PlaybackPlayState::Playing);
+        assert!(auth_start);
 
         // Quantized integer-second SMTC updates 300ms late (1000ms at +1300ms, 2000ms at +2300ms) -> never snap backwards!
         let (p1, _, auth1) = resolve_timeline_position(
@@ -1393,7 +1510,7 @@ mod tests {
             200_000,
             Some(0),
             Some(2000),
-            t0 + Duration::from_millis(1_300),
+            t_start + Duration::from_millis(1_000),
         );
         assert_eq!(p1, 1_300);
         assert!(!auth1);
@@ -1406,7 +1523,7 @@ mod tests {
             200_000,
             Some(0),
             Some(3000),
-            t0 + Duration::from_millis(2_300),
+            t_start + Duration::from_millis(2_000),
         );
         assert_eq!(p2, 2_300);
         assert!(!auth2);
@@ -1481,7 +1598,7 @@ mod tests {
 
         // Next track begins with raw_pos_ms = 0 and a 4000ms-stale LastUpdatedTime (stale_ts = 10_000).
         let t1 = t0 + Duration::from_millis(500);
-        let (p0, _, auth0) = resolve_timeline_position(
+        let (p0, st0, auth0) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
@@ -1492,10 +1609,11 @@ mod tests {
             t1,
         );
         assert_eq!(p0, 0, "Must ignore stale 4000ms delta on track transition");
+        assert_eq!(st0, PlaybackPlayState::Buffering);
         assert!(auth0);
 
-        // Tick 2: still holding the exact same stale LastUpdatedTime -> advances 1:1 to 220ms (no freeze at 0ms, no 4s spike!).
-        let (p1, _, _) = resolve_timeline_position(
+        // Tick 2: still at raw_pos_ms = 0 with stale ts -> stays Buffering at 0ms (no dead-air advance!).
+        let (p1, st1, auth1) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
@@ -1505,20 +1623,23 @@ mod tests {
             Some(10_000),
             t1 + Duration::from_millis(220),
         );
-        assert_eq!(p1, 220, "Must advance 1:1 without freezing at 0ms or spiking to 4220ms");
+        assert_eq!(p1, 0, "Zero-motion guard keeps clock at 0ms while raw_pos_ms <= 250");
+        assert_eq!(st1, PlaybackPlayState::Buffering);
+        assert!(!auth1);
 
-        // Fresh LastUpdatedTime arrives after a >= 1.2s buffer stall (t1 + 1600ms, cal_pos = 150ms) -> snaps authoritatively!
-        let (p2, _, auth2) = resolve_timeline_position(
+        // First audio motion arrives with fresh timestamp -> starts Playing accurately at 330ms.
+        let (p2, st2, auth2) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
-            120,
+            300,
             210_000,
             Some(30),
             Some(20_000),
             t1 + Duration::from_millis(1600),
         );
-        assert_eq!(p2, 150);
+        assert_eq!(p2, 330);
+        assert_eq!(st2, PlaybackPlayState::Playing);
         assert!(auth2);
     }
 
@@ -1527,8 +1648,8 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        // Track starts at 0ms with fresh timestamp.
-        let (p0, _, _) = resolve_timeline_position(
+        // Track starts at 0ms -> Zero-Motion Guard holds at 0ms / Buffering until audio moves > 250ms.
+        let (p0, st0, _) = resolve_timeline_position(
             &mut tracker,
             "track-buf",
             PlaybackPlayState::Playing,
@@ -1539,32 +1660,49 @@ mod tests {
             t0,
         );
         assert_eq!(p0, 0);
+        assert_eq!(st0, PlaybackPlayState::Buffering);
 
-        // Clock advances smoothly to 2500ms while player hasn't emitted a new snapshot yet.
+        // Audio begins at t0 + 300ms (raw_pos_ms = 300ms).
+        let t_start = t0 + Duration::from_millis(300);
+        let (p_start, st_start, auth_start) = resolve_timeline_position(
+            &mut tracker,
+            "track-buf",
+            PlaybackPlayState::Playing,
+            300,
+            200_000,
+            Some(0),
+            Some(1_500),
+            t_start,
+        );
+        assert_eq!(p_start, 300);
+        assert_eq!(st_start, PlaybackPlayState::Playing);
+        assert!(auth_start);
+
+        // Clock advances smoothly to 2800ms while player hasn't emitted a new snapshot yet.
         let (p1, _, _) = resolve_timeline_position(
             &mut tracker,
             "track-buf",
             PlaybackPlayState::Playing,
-            0,
+            300,
             200_000,
             Some(0),
-            Some(1_000),
-            t0 + Duration::from_millis(2_500),
+            Some(1_500),
+            t_start + Duration::from_millis(2_500),
         );
-        assert_eq!(p1, 2_500);
+        assert_eq!(p1, 2_800);
 
-        // At t=3s (inside 5s window), fresh TimelinePropertiesChanged arrives: raw_pos_ms=200ms + delta=30ms (>= 1200ms diff).
+        // At t_start+3s (inside 5s window), fresh TimelinePropertiesChanged arrives: raw_pos_ms=400ms + delta=30ms (>= 1200ms diff).
         let (p2, _, auth2) = resolve_timeline_position(
             &mut tracker,
             "track-buf",
             PlaybackPlayState::Playing,
-            200,
+            400,
             200_000,
             Some(30),
             Some(2_000),
-            t0 + Duration::from_millis(3_000),
+            t_start + Duration::from_millis(3_000),
         );
-        assert_eq!(p2, 230);
+        assert_eq!(p2, 430);
         assert!(auth2);
     }
 
@@ -1573,7 +1711,7 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        let (p0, _, _) = resolve_timeline_position(
+        let (p0, st0, _) = resolve_timeline_position(
             &mut tracker,
             "track-lock",
             PlaybackPlayState::Playing,
@@ -1584,6 +1722,21 @@ mod tests {
             t0,
         );
         assert_eq!(p0, 0);
+        assert_eq!(st0, PlaybackPlayState::Buffering);
+
+        let t_start = t0 + Duration::from_millis(300);
+        let (p_start, st_start, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-lock",
+            PlaybackPlayState::Playing,
+            300,
+            200_000,
+            Some(0),
+            Some(1_500),
+            t_start,
+        );
+        assert_eq!(p_start, 300);
+        assert_eq!(st_start, PlaybackPlayState::Playing);
 
         // Advance smoothly past the 5s startup window (to 6000ms).
         let (p1, _, _) = resolve_timeline_position(
@@ -1594,7 +1747,7 @@ mod tests {
             200_000,
             Some(0),
             Some(2_000),
-            t0 + Duration::from_millis(6_000),
+            t_start + Duration::from_millis(5_700),
         );
         assert_eq!(p1, 6_000);
 
@@ -1607,7 +1760,7 @@ mod tests {
             200_000,
             Some(0),
             Some(3_000),
-            t0 + Duration::from_millis(6_800),
+            t_start + Duration::from_millis(6_500),
         );
         assert_eq!(p2, 6_800);
         assert!(!auth2);
@@ -1618,7 +1771,7 @@ mod tests {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
-        let (p0, _, _) = resolve_timeline_position(
+        let (p0, st0, _) = resolve_timeline_position(
             &mut tracker,
             "track-quant",
             PlaybackPlayState::Playing,
@@ -1629,33 +1782,48 @@ mod tests {
             t0,
         );
         assert_eq!(p0, 0);
+        assert_eq!(st0, PlaybackPlayState::Buffering);
 
-        // 400ms later, audio stream emits raw_pos=0 (-400ms behind) -> must NOT snap back to 0!
+        let t_start = t0 + Duration::from_millis(300);
+        let (p_start, st_start, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-quant",
+            PlaybackPlayState::Playing,
+            300,
+            200_000,
+            Some(0),
+            Some(1_500),
+            t_start,
+        );
+        assert_eq!(p_start, 300);
+        assert_eq!(st_start, PlaybackPlayState::Playing);
+
+        // 400ms later (est=700ms), lagged SMTC emits raw_pos=300 (-400ms behind) -> must NOT snap back to 300!
         let (p1, _, auth1) = resolve_timeline_position(
             &mut tracker,
             "track-quant",
             PlaybackPlayState::Playing,
-            0,
+            300,
             200_000,
             Some(0),
             Some(2_000),
-            t0 + Duration::from_millis(400),
+            t_start + Duration::from_millis(400),
         );
-        assert_eq!(p1, 400);
+        assert_eq!(p1, 700);
         assert!(!auth1);
 
-        // At +1700ms, quantized SMTC reports raw_pos=1000ms (-700ms behind, < 1200ms) -> stays monotonic!
+        // At +1700ms (est=2000ms), quantized SMTC reports raw_pos=1300ms (-700ms behind, < 1200ms) -> stays monotonic!
         let (p2, _, auth2) = resolve_timeline_position(
             &mut tracker,
             "track-quant",
             PlaybackPlayState::Playing,
-            1_000,
+            1_300,
             200_000,
             Some(0),
             Some(3_000),
-            t0 + Duration::from_millis(1_700),
+            t_start + Duration::from_millis(1_700),
         );
-        assert_eq!(p2, 1_700);
+        assert_eq!(p2, 2_000);
         assert!(!auth2);
     }
 
@@ -1705,9 +1873,9 @@ mod tests {
         assert_eq!(p_r1, 66_200);
         assert!(!auth_r1);
 
-        // Poll 2 (220ms later): raw_pos=0ms, winrt_delta=220ms, catchup=220ms -> snaps to 220ms (NOT 440ms!).
+        // Poll 2 (220ms later): raw_pos=0ms confirms restart and enters Zero-Motion Buffering at 0ms.
         let t_r2 = t_r1 + Duration::from_millis(220);
-        let (p_r2, _, auth_r2) = resolve_timeline_position(
+        let (p_r2, st_r2, auth_r2) = resolve_timeline_position(
             &mut tracker,
             "track-restart",
             PlaybackPlayState::Playing,
@@ -1717,11 +1885,28 @@ mod tests {
             Some(3_000),
             t_r2,
         );
-        assert_eq!(p_r2, 220);
+        assert_eq!(p_r2, 0);
+        assert_eq!(st_r2, PlaybackPlayState::Buffering);
         assert!(auth_r2);
 
-        // Verify 5s startup window was re-armed: +1s later a forward 300ms catchup is authoritative!
-        let (p_r3, _, auth_r3) = resolve_timeline_position(
+        // Audio moves -> unlocks cleanly at 320ms without double-counting, and 5s startup window is re-armed!
+        let t_r3 = t_r2 + Duration::from_millis(300);
+        let (p_r3, st_r3, auth_r3) = resolve_timeline_position(
+            &mut tracker,
+            "track-restart",
+            PlaybackPlayState::Playing,
+            300,
+            200_000,
+            Some(20),
+            Some(3_500),
+            t_r3,
+        );
+        assert_eq!(p_r3, 320);
+        assert_eq!(st_r3, PlaybackPlayState::Playing);
+        assert!(auth_r3);
+
+        // Verify 5s startup window was re-armed: +1s later a forward catchup is authoritative!
+        let (p_r4, st_r4, auth_r4) = resolve_timeline_position(
             &mut tracker,
             "track-restart",
             PlaybackPlayState::Playing,
@@ -1729,10 +1914,11 @@ mod tests {
             200_000,
             Some(20),
             Some(4_000),
-            t_r2 + Duration::from_millis(1_000),
+            t_r3 + Duration::from_millis(1_000),
         );
-        assert_eq!(p_r3, 1_520);
-        assert!(auth_r3);
+        assert_eq!(p_r4, 1_520);
+        assert_eq!(st_r4, PlaybackPlayState::Playing);
+        assert!(auth_r4);
     }
 
     #[test]
@@ -1754,7 +1940,7 @@ mod tests {
 
         // Tick 1: Track B arrives with Track A's exact timestamp (10_000) and leftover raw_pos_ms=180_000.
         let t1 = t0 + Duration::from_millis(220);
-        let (p0, _, auth0) = resolve_timeline_position(
+        let (p0, st0, auth0) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
@@ -1765,11 +1951,12 @@ mod tests {
             t1,
         );
         assert_eq!(p0, 0, "Must reset Track A leftover position to 0ms");
+        assert_eq!(st0, PlaybackPlayState::Buffering);
         assert!(auth0);
 
         // Tick 2: GSMTC STILL reports repeated leftover raw_pos_ms=180_000 + stale ts 10_000 -> must NOT jump to 180_000ms!
         let t2 = t1 + Duration::from_millis(220);
-        let (p1, _, _) = resolve_timeline_position(
+        let (p1, st1, auth1) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
@@ -1779,10 +1966,13 @@ mod tests {
             Some(10_000),
             t2,
         );
-        assert_eq!(p1, 220, "Must hold monotonic 1:1 even if Track A raw_pos repeats once more");
+        assert_eq!(p1, 0, "Zero-motion guard holds Track A carryover at 0ms / Buffering");
+        assert_eq!(st1, PlaybackPlayState::Buffering);
+        assert!(!auth1);
 
-        // Tick 3: GSMTC resets raw_pos_ms=0 + fresh ts 20_000 -> advances smoothly at 440ms without jumping back!
-        let (p2, _, _) = resolve_timeline_position(
+        // Tick 3: GSMTC resets raw_pos_ms=0 + fresh ts 20_000 -> stays buffered at 0ms until audio moves > 250ms.
+        let t3 = t2 + Duration::from_millis(220);
+        let (p2, st2, auth2) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
@@ -1790,13 +1980,30 @@ mod tests {
             210_000,
             Some(20),
             Some(20_000),
-            t2 + Duration::from_millis(220),
+            t3,
         );
-        assert_eq!(p2, 440);
+        assert_eq!(p2, 0);
+        assert_eq!(st2, PlaybackPlayState::Buffering);
+        assert!(!auth2);
+
+        // Tick 4: Real audio motion (> 250ms) starts Track B cleanly!
+        let (p3, st3, auth3) = resolve_timeline_position(
+            &mut tracker,
+            "track-b",
+            PlaybackPlayState::Playing,
+            320,
+            210_000,
+            Some(20),
+            Some(30_000),
+            t3 + Duration::from_millis(320),
+        );
+        assert_eq!(p3, 340);
+        assert_eq!(st3, PlaybackPlayState::Playing);
+        assert!(auth3);
     }
 
     #[test]
-    fn valid_900ms_initial_delta_with_fresh_timestamp_is_honored_on_track_transition() {
+    fn valid_900ms_initial_delta_with_fresh_timestamp_is_honored_once_audio_moves() {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
 
@@ -1812,18 +2019,161 @@ mod tests {
         );
         assert_eq!(p_prev, 180_000);
 
-        // Next track arrives with a fresh LastUpdatedTime (20_000 != 10_000) and 900ms elapsed since start.
-        let (p_next, _, auth_next) = resolve_timeline_position(
+        // Next track arrives already past 250ms motion threshold with fresh LastUpdatedTime (20_000 != 10_000).
+        let (p_next, st_next, auth_next) = resolve_timeline_position(
             &mut tracker,
             "track-b",
             PlaybackPlayState::Playing,
-            0,
+            300,
             210_000,
-            Some(900),
+            Some(600),
             Some(20_000),
             t0 + Duration::from_millis(1_000),
         );
         assert_eq!(p_next, 900);
+        assert_eq!(st_next, PlaybackPlayState::Playing);
         assert!(auth_next);
+    }
+
+    #[test]
+    fn wifi_7s_zero_motion_stall_stays_buffered_then_starts_cleanly_when_audio_moves() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        // Previous track was playing cleanly.
+        let (p_prev, _, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-a",
+            PlaybackPlayState::Playing,
+            195_000,
+            200_000,
+            Some(0),
+            Some(10_000),
+            t0,
+        );
+        assert_eq!(p_prev, 195_000);
+
+        // Next track starts while Wi-Fi is dead -> GSMTC reports raw_pos_ms=0.
+        let t_switch = t0 + Duration::from_millis(300);
+        let (p0, st0, auth0) = resolve_timeline_position(
+            &mut tracker,
+            "track-wifi",
+            PlaybackPlayState::Playing,
+            0,
+            210_000,
+            Some(0),
+            Some(20_000),
+            t_switch,
+        );
+        assert_eq!(p0, 0);
+        assert_eq!(st0, PlaybackPlayState::Buffering);
+        assert!(auth0);
+
+        // Dead Wi-Fi stalls for 7 full seconds with GSMTC stuck at raw_pos_ms=0.
+        // VERSE must stay Buffering at 0ms and NEVER synthesize 0 -> 7000ms.
+        for sec in 1..=7 {
+            let (p_stall, st_stall, auth_stall) = resolve_timeline_position(
+                &mut tracker,
+                "track-wifi",
+                PlaybackPlayState::Playing,
+                0,
+                210_000,
+                Some(sec * 1_000),
+                Some(20_000),
+                t_switch + Duration::from_secs(sec),
+            );
+            assert_eq!(p_stall, 0, "Stalled second {sec} must hold at 0ms");
+            assert_eq!(st_stall, PlaybackPlayState::Buffering);
+            assert!(!auth_stall);
+        }
+
+        // At t = 7.35s, Wi-Fi reconnects and audio actually begins moving (> 250ms).
+        let t_audio_start = t_switch + Duration::from_millis(7_350);
+        let (p_live, st_live, auth_live) = resolve_timeline_position(
+            &mut tracker,
+            "track-wifi",
+            PlaybackPlayState::Playing,
+            320,
+            210_000,
+            Some(30),
+            Some(30_000),
+            t_audio_start,
+        );
+        assert_eq!(p_live, 350);
+        assert_eq!(st_live, PlaybackPlayState::Playing);
+        assert!(auth_live);
+
+        // 1000ms after real audio start, clock advances monotonically to 1350ms.
+        let (p_follow, st_follow, _) = resolve_timeline_position(
+            &mut tracker,
+            "track-wifi",
+            PlaybackPlayState::Playing,
+            1_350,
+            210_000,
+            Some(0),
+            Some(31_000),
+            t_audio_start + Duration::from_millis(1_000),
+        );
+        assert_eq!(st_follow, PlaybackPlayState::Playing);
+        assert_eq!(p_follow, 1_350);
+    }
+
+    #[test]
+    fn steady_state_buffer_stall_at_same_raw_pos_recovers_via_pending_backward_seek() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        // Track playing smoothly past 5s startup window.
+        resolve_timeline_position(
+            &mut tracker,
+            "track-steady",
+            PlaybackPlayState::Playing,
+            20_000,
+            200_000,
+            Some(0),
+            Some(1_000),
+            t0,
+        );
+        let t_past = t0 + Duration::from_millis(6_000);
+        resolve_timeline_position(
+            &mut tracker,
+            "track-steady",
+            PlaybackPlayState::Playing,
+            26_000,
+            200_000,
+            Some(0),
+            Some(2_000),
+            t_past,
+        );
+
+        // Player stalls for 2.4s while raw_pos_ms remains quantized at 26_000, then emits fresh LastUpdatedTime.
+        let t_s1 = t_past + Duration::from_millis(2_400);
+        let (p_s1, _, auth_s1) = resolve_timeline_position(
+            &mut tracker,
+            "track-steady",
+            PlaybackPlayState::Playing,
+            26_000,
+            200_000,
+            Some(0),
+            Some(3_000),
+            t_s1,
+        );
+        assert_eq!(p_s1, 28_400);
+        assert!(!auth_s1);
+
+        // Poll 2 confirms persistent 26_000ms stall -> recovers authoritatively to 26_150ms.
+        let t_s2 = t_s1 + Duration::from_millis(150);
+        let (p_s2, _, auth_s2) = resolve_timeline_position(
+            &mut tracker,
+            "track-steady",
+            PlaybackPlayState::Playing,
+            26_000,
+            200_000,
+            Some(0),
+            Some(4_000),
+            t_s2,
+        );
+        assert_eq!(p_s2, 26_150);
+        assert!(auth_s2);
     }
 }

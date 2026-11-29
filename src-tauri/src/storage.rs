@@ -63,6 +63,10 @@ impl Storage {
                 refresh_token TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite tables: {e}"))?;
@@ -234,6 +238,46 @@ impl Storage {
             .map_err(|e| format!("Failed to clear Spotify tokens: {e}"))?;
         Ok(())
     }
+
+    /// Compares `stamp` against the persisted executable build/install stamp and clears stale
+    /// `lyrics_cache` and `settings` whenever a different `.exe` build is launched.
+    pub fn sync_install_stamp(&self, stamp: &str) -> Result<bool, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'install_stamp'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to query app_meta install_stamp: {e}"))?;
+
+        if existing.as_deref() == Some(stamp) {
+            return Ok(false);
+        }
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to start install_stamp reset transaction: {e}"))?;
+        tx.execute("DELETE FROM lyrics_cache", [])
+            .map_err(|e| format!("Failed to clear lyrics_cache on new install: {e}"))?;
+        tx.execute("DELETE FROM settings", [])
+            .map_err(|e| format!("Failed to clear settings on new install: {e}"))?;
+        tx.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('install_stamp', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![stamp],
+        )
+        .map_err(|e| format!("Failed to persist install_stamp: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit install_stamp reset: {e}"))?;
+
+        Ok(true)
+    }
 }
 
 /// Normalizes any persisted/incoming visual mode to the single supported Neural Constellation mode (`"neural"`).
@@ -362,5 +406,79 @@ mod tests {
             .load_spotify_tokens()
             .expect("load after clear")
             .is_none());
+    }
+
+    #[test]
+    fn sync_install_stamp_clears_cache_only_when_stamp_changes() {
+        let storage = Storage::in_memory().expect("in-memory db");
+
+        // Seed pre-existing cached lyrics + custom settings (simulating an older install's verse.db).
+        let old_lyrics = LyricsResult {
+            status: LyricsStatus::Plain,
+            source_name: "LRCLIB".to_string(),
+            track_title: "Old Track".to_string(),
+            artist_name: "Old Artist".to_string(),
+            synced_lines: vec![],
+            plain_lines: vec!["Old cached line".to_string()],
+            message: None,
+            from_cache: false,
+        };
+        storage
+            .save_cached_lyrics("old artist::old track", &old_lyrics)
+            .expect("seed old cache");
+
+        let mut old_settings = AppSettings::default();
+        old_settings.lyric_offset_ms = -750;
+        old_settings.prefer_source = "apple_music".to_string();
+        storage
+            .save_settings(&old_settings)
+            .expect("seed old settings");
+
+        // First launch of "build-a": detects no prior stamp -> resets stale cache & settings.
+        let reset_a = storage
+            .sync_install_stamp("build-a")
+            .expect("sync build-a first run");
+        assert!(reset_a);
+        assert!(storage
+            .get_cached_lyrics("old artist::old track")
+            .expect("query old cache after reset")
+            .is_none());
+        let reloaded_defaults = storage.load_settings().expect("load reset settings");
+        assert_eq!(reloaded_defaults.lyric_offset_ms, 0);
+        assert_eq!(reloaded_defaults.prefer_source, "auto");
+
+        // User builds new cache + settings during "build-a".
+        storage
+            .save_cached_lyrics("new artist::new track", &old_lyrics)
+            .expect("cache on build-a");
+        storage
+            .save_settings(&old_settings)
+            .expect("save settings on build-a");
+
+        // Relaunching the same "build-a" preserves cache & settings.
+        let reset_a_again = storage
+            .sync_install_stamp("build-a")
+            .expect("sync build-a second run");
+        assert!(!reset_a_again);
+        assert!(storage
+            .get_cached_lyrics("new artist::new track")
+            .expect("query preserved cache")
+            .is_some());
+        let preserved_settings = storage.load_settings().expect("load preserved settings");
+        assert_eq!(preserved_settings.lyric_offset_ms, -750);
+        assert_eq!(preserved_settings.prefer_source, "apple_music");
+
+        // Launching newly installed "build-b" clears previous build's cache & settings.
+        let reset_b = storage
+            .sync_install_stamp("build-b")
+            .expect("sync build-b");
+        assert!(reset_b);
+        assert!(storage
+            .get_cached_lyrics("new artist::new track")
+            .expect("query cleared cache on build-b")
+            .is_none());
+        let reset_settings_b = storage.load_settings().expect("load settings on build-b");
+        assert_eq!(reset_settings_b.lyric_offset_ms, 0);
+        assert_eq!(reset_settings_b.prefer_source, "auto");
     }
 }

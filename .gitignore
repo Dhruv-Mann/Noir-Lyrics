@@ -17,6 +17,7 @@ src-tauri/target/
 .gemini/
 skills-lock.json
 team.md
+LYRIC_SYNC.md
 
 # Local databases & environment secrets
 *.db

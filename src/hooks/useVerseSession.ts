@@ -40,6 +40,7 @@ import type {
   LyricsResult,
   PlaybackClock,
   PlaybackPlayState,
+  PlaybackSource,
   PlaybackState,
   PlatformCapabilities,
   PreferSource,
@@ -51,6 +52,7 @@ import type {
 
 const IDLE_TIMEOUT_MS = 3200;
 const POLL_INTERVAL_MS = 450;
+const BACKUP_POLL_INTERVAL_MS = 2000;
 const UI_PROGRESS_TICK_MS = 100;
 
 export interface VerseSession {
@@ -151,39 +153,16 @@ export function useVerseSession(): VerseSession {
   const pollSeqRef = useRef<number>(0);
   const lastAppliedSeqRef = useRef<number>(0);
   const lastBackendSyncSeqRef = useRef<number>(0);
+  const playbackSourceRef = useRef<PlaybackSource>(INITIAL_PLAYBACK.source);
+  const latestPlaybackRef = useRef<PlaybackState>(INITIAL_PLAYBACK);
+  latestPlaybackRef.current = playback;
   const activeTrackKeyRef = useRef<string>("");
   const activeSongMetaRef = useRef<string>("");
   const loadedTrackKeyRef = useRef<string>("");
-  const backwardRegressionStreakRef = useRef<number>(0);
+  const inFlightTrackMetaRef = useRef<string>("");
   const blockedRegressionsTotalRef = useRef<number>(0);
-  const recoveredGlitchesRef = useRef<number>(0);
-  const lastHealthyPlayRef = useRef<{
-    songMetaKey: string;
-    audioPosMs: number;
-    wallPerfMs: number;
-  } | null>(null);
-  const outageGlitchRef = useRef<{
-    songMetaKey: string;
-    startedPerfMs: number;
-    audioPosMs: number;
-    wasIdleDropout: boolean;
-    wasBuffering: boolean;
-    pausedPolls: number;
-  } | null>(null);
-  const lastReportedPosRef = useRef<{
-    songMetaKey: string;
-    posMs: number;
-    advancingStreak: number;
-  } | null>(null);
-  const pendingBackwardSeekRef = useRef<{
-    targetPosMs: number;
-    firstSeenPerfMs: number;
-    polls: number;
-  } | null>(null);
-  const trackStartupRef = useRef<{
-    songMetaKey: string;
-    startedPerfMs: number;
-  } | null>(null);
+  const idleClearTimerRef = useRef<number | null>(null);
+  const artistDebounceTimerRef = useRef<number | null>(null);
   const lyricsSeqRef = useRef<number>(0);
   const idleTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
@@ -305,22 +284,11 @@ export function useVerseSession(): VerseSession {
         : "idle";
       const nextIsPlaying = nextStatus === "playing" && next.isPlaying;
 
-      const existingStartup = trackStartupRef.current;
-      const inStartupWindowForSync = Boolean(
-        hasTrack &&
-          nextIsPlaying &&
-          existingStartup &&
-          existingStartup.songMetaKey === nextSongMeta &&
-          anchorPerf - existingStartup.startedPerfMs <= 5000
-      );
-
       if (next.syncSeq && next.syncSeq < lastBackendSyncSeqRef.current) {
         const seqLag = lastBackendSyncSeqRef.current - next.syncSeq;
-        // Allow concurrent authoritative startup/restart calibration (up to 2 seqs behind) so racing polls never drop it
+        // Allow concurrent authoritative startup/restart packets (up to 2 seqs behind when position <= 1500ms)
         const allowStartupAuthoritative =
-          Boolean(next.timelineAuthoritative) &&
-          seqLag <= 2 &&
-          (inStartupWindowForSync || next.positionMs <= 1500);
+          Boolean(next.timelineAuthoritative) && seqLag <= 2 && next.positionMs <= 1500;
         if (!allowStartupAuthoritative) {
           return;
         }
@@ -329,32 +297,10 @@ export function useVerseSession(): VerseSession {
         lastBackendSyncSeqRef.current = next.syncSeq;
       }
 
+      playbackSourceRef.current = next.source;
       setPlayback(next);
 
       const clock = playbackClockRef.current;
-      const isSongRestart = Boolean(
-        hasTrack &&
-          nextIsPlaying &&
-          next.timelineAuthoritative &&
-          next.positionMs <= 1500 &&
-          clock.songMetaKey === nextSongMeta &&
-          clock.basePosMs > 2500
-      );
-
-      if (!hasTrack) {
-        trackStartupRef.current = null;
-      } else if (trackStartupRef.current?.songMetaKey !== nextSongMeta || isSongRestart) {
-        trackStartupRef.current = nextIsPlaying
-          ? { songMetaKey: nextSongMeta, startedPerfMs: anchorPerf }
-          : null;
-      }
-      const inStartupWindow = Boolean(
-        hasTrack &&
-          nextIsPlaying &&
-          trackStartupRef.current?.songMetaKey === nextSongMeta &&
-          anchorPerf - trackStartupRef.current.startedPerfMs <= 5000
-      );
-
       const trackChanged = nextTrackKey !== activeTrackKeyRef.current;
       const sameSong = hasTrack && nextSongMeta !== "" && nextSongMeta === clock.songMetaKey;
       const predictedNow = samplePlaybackClockMs(clock, anchorPerf);
@@ -370,39 +316,12 @@ export function useVerseSession(): VerseSession {
           sampleAgeMs,
           driftMs: Math.round(delta),
           blockedRegressions: blockedRegressionsTotalRef.current,
-          recoveredGlitches: recoveredGlitchesRef.current,
           clockPosMs: Math.round(predictedNow),
           reportedPosMs: next.positionMs,
         };
       }
 
-      const updateHealthyPlayAnchor = (posMs: number) => {
-        if (hasTrack && nextIsPlaying && nextSongMeta) {
-          lastHealthyPlayRef.current = {
-            songMetaKey: nextSongMeta,
-            audioPosMs: posMs,
-            wallPerfMs: anchorPerf,
-          };
-        }
-      };
-
-      const prevReported = lastReportedPosRef.current;
-      let nextAdvancingStreak = 0;
-      if (hasTrack && nextIsPlaying && prevReported && prevReported.songMetaKey === nextSongMeta) {
-        if (next.positionMs > prevReported.posMs + 80) {
-          nextAdvancingStreak = prevReported.advancingStreak + 1;
-        }
-      }
-      lastReportedPosRef.current = hasTrack
-        ? {
-            songMetaKey: nextSongMeta,
-            posMs: next.positionMs,
-            advancingStreak: nextAdvancingStreak,
-          }
-        : null;
-
-      // Explicit state transitions OR backend-verified authoritative updates (seek, buffer finish, buffer re-alignment)
-      // Note: trackId flips on the exact same song (e.g. Spotify <-> GSMTC) do NOT trigger a reset!
+      // Authoritative state transitions (Rust timelineAuthoritative, song switch, or play/pause/buffer transition)
       const stateTransition =
         forceSnap ||
         Boolean(next.timelineAuthoritative) ||
@@ -411,97 +330,16 @@ export function useVerseSession(): VerseSession {
         clock.isPlaying !== nextIsPlaying;
 
       if (stateTransition) {
-        backwardRegressionStreakRef.current = 0;
-        pendingBackwardSeekRef.current = null;
-
-        // Track buffering/idle/pause outages so real Wi-Fi buffering pauses cleanly while OS dropouts recover cleanly.
-        if (
-          !forceSnap &&
-          !nextIsPlaying &&
-          lastHealthyPlayRef.current &&
-          (!hasTrack || nextSongMeta === lastHealthyPlayRef.current.songMetaKey)
-        ) {
-          const healthy = lastHealthyPlayRef.current;
-          const prevOutage = outageGlitchRef.current;
-          outageGlitchRef.current = prevOutage && prevOutage.songMetaKey === healthy.songMetaKey
-            ? {
-                ...prevOutage,
-                wasIdleDropout: prevOutage.wasIdleDropout || nextStatus === "idle",
-                wasBuffering: prevOutage.wasBuffering || nextStatus === "buffering",
-                pausedPolls: prevOutage.pausedPolls + (nextStatus === "paused" ? 1 : 0),
-              }
-            : {
-                songMetaKey: healthy.songMetaKey,
-                startedPerfMs: healthy.wallPerfMs,
-                audioPosMs: healthy.audioPosMs,
-                wasIdleDropout: nextStatus === "idle",
-                wasBuffering: nextStatus === "buffering",
-                pausedPolls: nextStatus === "paused" ? 1 : 0,
-              };
-
-          // Preserve monotonic clock when pausing/buffering unless an explicit scrub (> 2.5s) happened.
-          const isPauseScrub = nextStatus === "paused" && Math.abs(next.positionMs - predictedNow) > 2500 && next.positionMs > 500;
-          const safeHoldPos =
-            sameSong && !isPauseScrub && predictedNow > clock.basePosMs && next.positionMs < predictedNow
-              ? predictedNow
-              : sameSong && predictedNow > 1500 && next.positionMs < 500
-              ? predictedNow
-              : next.positionMs;
-
-          playbackClockRef.current = {
-            basePosMs: safeHoldPos,
-            anchorPerfMs: anchorPerf,
-            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
-            isPlaying: false,
-            status: nextStatus,
-            songMetaKey: sameSong ? nextSongMeta : clock.songMetaKey,
-            seq: clock.seq + 1,
-          };
-          setPositionMs(safeHoldPos);
-          return;
-        }
-
-        // Resuming playback on the same song: trust player's resumed position (monotonic unless real scrub).
-        let resolvedPos = next.positionMs;
-        const outage = outageGlitchRef.current;
-        const healthy = lastHealthyPlayRef.current;
-        if (
+        // Hold monotonic clock ONLY when pausing/buffering mid-track receives a transient <500ms zero dip
+        const resolvedPos =
           !forceSnap &&
           !next.timelineAuthoritative &&
-          !inStartupWindow &&
-          nextIsPlaying &&
-          hasTrack &&
-          healthy &&
-          healthy.songMetaKey === nextSongMeta
-        ) {
-          const glitchWallElapsed = anchorPerf - healthy.wallPerfMs;
-          const isIdleDropoutRecovery =
-            glitchWallElapsed > 0 &&
-            glitchWallElapsed < 2500 &&
-            outage &&
-            outage.songMetaKey === nextSongMeta &&
-            !outage.wasBuffering &&
-            (outage.wasIdleDropout || !sameSong);
-
-          const audioKeptAdvancing = next.positionMs > healthy.audioPosMs + 120;
-          if (isIdleDropoutRecovery || (!outage?.wasBuffering && glitchWallElapsed < 3500 && audioKeptAdvancing)) {
-            const wallExpected = Math.min(
-              next.durationMs || Number.MAX_SAFE_INTEGER,
-              healthy.audioPosMs + glitchWallElapsed
-            );
-            if (wallExpected > resolvedPos + 40) {
-              const catchupMs = Math.round(wallExpected - resolvedPos);
-              resolvedPos = wallExpected;
-              recoveredGlitchesRef.current += 1;
-              console.info(
-                `[VERSE][SYNC] Caught up +${catchupMs}ms after transient dropout (reported=${next.positionMs}ms -> caughtUp=${Math.round(resolvedPos)}ms)`
-              );
-            }
-          } else if (outage?.wasBuffering && resolvedPos < 500 && clock.basePosMs > 1500) {
-            resolvedPos = clock.basePosMs;
-          }
-        }
-        outageGlitchRef.current = null;
+          !nextIsPlaying &&
+          sameSong &&
+          clock.basePosMs > 1500 &&
+          next.positionMs < 500
+            ? clock.basePosMs
+            : next.positionMs;
 
         playbackClockRef.current = {
           basePosMs: resolvedPos,
@@ -509,23 +347,15 @@ export function useVerseSession(): VerseSession {
           durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
           isPlaying: nextIsPlaying,
           status: nextStatus,
-          songMetaKey: nextSongMeta,
+          songMetaKey: hasTrack ? nextSongMeta : "",
           seq: clock.seq + 1,
         };
         setPositionMs(resolvedPos);
-        updateHealthyPlayAnchor(resolvedPos);
         return;
       }
 
       if (!nextIsPlaying) {
-        if (
-          outageGlitchRef.current &&
-          outageGlitchRef.current.songMetaKey === nextSongMeta
-        ) {
-          if (nextStatus === "paused") outageGlitchRef.current.pausedPolls += 1;
-          if (nextStatus === "buffering") outageGlitchRef.current.wasBuffering = true;
-        }
-        if (absDrift > 50 && !(predictedNow > 1500 && next.positionMs < 500)) {
+        if (absDrift > 50 && !(clock.basePosMs > 1500 && next.positionMs < 500)) {
           playbackClockRef.current = {
             ...clock,
             basePosMs: next.positionMs,
@@ -538,13 +368,27 @@ export function useVerseSession(): VerseSession {
         return;
       }
 
-      outageGlitchRef.current = null;
+      // Steady playing on the same song without timelineAuthoritative:
+      // Rust owns startup calibration, Wi-Fi buffering hold, and backward-seek confirmation.
+      if (delta < -90) {
+        if (delta < -3000) {
+          // Safety fallback for non-Windows platforms on large unflagged backward seeks
+          playbackClockRef.current = {
+            ...clock,
+            basePosMs: next.positionMs,
+            anchorPerfMs: anchorPerf,
+            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
+            seq: clock.seq + 1,
+          };
+          setPositionMs(next.positionMs);
+          return;
+        }
+        // Ignore routine negative GSMTC quantization jitter unconditionally
+        blockedRegressionsTotalRef.current += 1;
+        return;
+      }
 
-      // During the first 5s startup window, only catch FORWARD on non-authoritative polls (delta > 120).
-      // Never drag backward (delta < 0) unless Rust explicitly marks timelineAuthoritative === true.
-      if (inStartupWindow && !next.timelineAuthoritative && delta > 120) {
-        pendingBackwardSeekRef.current = null;
-        backwardRegressionStreakRef.current = 0;
+      if (delta > 120) {
         playbackClockRef.current = {
           ...clock,
           basePosMs: next.positionMs,
@@ -553,114 +397,8 @@ export function useVerseSession(): VerseSession {
           seq: clock.seq + 1,
         };
         setPositionMs(next.positionMs);
-        updateHealthyPlayAnchor(next.positionMs);
-        console.info(
-          `[VERSE][SYNC] Startup forward calibration (${Math.round(predictedNow)}ms -> ${next.positionMs}ms, delta=+${Math.round(delta)}ms)`
-        );
-        return;
-      }
-
-      // Continuous forward playback on the same song (after 5s lock-in): enforce strict monotonicity!
-      if (delta < -90) {
-        if (Math.abs(delta) >= 2200) {
-          // Require 2 consecutive polls before committing a large backward seek so 1-poll glitches
-          // never restart the lyrics animation or cause lasting delay.
-          let confirmSeek = false;
-          let firstSeen = anchorPerf;
-
-          const prevPending = pendingBackwardSeekRef.current;
-          if (prevPending && Math.abs(prevPending.targetPosMs - next.positionMs) <= 1500) {
-            firstSeen = prevPending.firstSeenPerfMs;
-            const nextPolls = prevPending.polls + 1;
-            if (nextPolls >= 2) {
-              confirmSeek = true;
-            } else {
-              pendingBackwardSeekRef.current = {
-                targetPosMs: next.positionMs,
-                firstSeenPerfMs: firstSeen,
-                polls: nextPolls,
-              };
-            }
-          } else {
-            pendingBackwardSeekRef.current = {
-              targetPosMs: next.positionMs,
-              firstSeenPerfMs: anchorPerf,
-              polls: 1,
-            };
-          }
-
-          if (confirmSeek) {
-            const catchupSincePoll1 = Math.max(0, anchorPerf - firstSeen);
-            const adjustedPos = next.positionMs + catchupSincePoll1;
-            console.info(
-              `[VERSE][SYNC] Confirmed backward seek: ${Math.round(predictedNow)}ms -> ${Math.round(adjustedPos)}ms (+${Math.round(catchupSincePoll1)}ms)`
-            );
-            backwardRegressionStreakRef.current = 0;
-            pendingBackwardSeekRef.current = null;
-            playbackClockRef.current = {
-              ...clock,
-              basePosMs: adjustedPos,
-              anchorPerfMs: anchorPerf,
-              durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
-              seq: clock.seq + 1,
-            };
-            setPositionMs(adjustedPos);
-            updateHealthyPlayAnchor(adjustedPos);
-            return;
-          }
-
-          // Poll 1 of large drop: keep running uninterrupted & record regression.
-          blockedRegressionsTotalRef.current += 1;
-          recoveredGlitchesRef.current += 1;
-          console.warn(
-            `[VERSE][SYNC] Ignored 1-poll backward reset glitch (${Math.round(delta)}ms, holding ${Math.round(predictedNow)}ms)`
-          );
-          updateHealthyPlayAnchor(predictedNow);
-          return;
-        }
-
-        // Unexplained sub-2.2s backward timestamp glitch: block backward jump and keep wall-clock anchor.
-        pendingBackwardSeekRef.current = null;
-        backwardRegressionStreakRef.current += 1;
-        blockedRegressionsTotalRef.current += 1;
-        console.warn(
-          `[VERSE][SYNC] Blocked backward jump (${Math.round(delta)}ms, streak=${backwardRegressionStreakRef.current}, predicted=${Math.round(predictedNow)}ms, reported=${next.positionMs}ms)`
-        );
-        updateHealthyPlayAnchor(predictedNow);
-        return;
-      }
-
-      pendingBackwardSeekRef.current = null;
-      backwardRegressionStreakRef.current = 0;
-
-      // Wall-clock fast-forward guard (disabled during first 5s startup calibration window):
-      // if a transient freeze dropped clock behind lastHealthy wall time, catch up monotonically.
-      let targetForwardPos = next.positionMs;
-      const healthy = lastHealthyPlayRef.current;
-      if (!inStartupWindow && healthy && healthy.songMetaKey === nextSongMeta) {
-        const wallExpected = Math.min(
-          next.durationMs || Number.MAX_SAFE_INTEGER,
-          healthy.audioPosMs + Math.max(0, anchorPerf - healthy.wallPerfMs)
-        );
-        if (wallExpected > predictedNow + 180 && targetForwardPos < wallExpected) {
-          targetForwardPos = wallExpected;
-        }
-      }
-
-      const forwardDelta = targetForwardPos - predictedNow;
-      if (forwardDelta > 120) {
-        const snapped = Math.max(predictedNow, targetForwardPos);
-        playbackClockRef.current = {
-          ...clock,
-          basePosMs: snapped,
-          anchorPerfMs: anchorPerf,
-          durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
-          seq: clock.seq + 1,
-        };
-        setPositionMs(snapped);
-        updateHealthyPlayAnchor(snapped);
-      } else if (forwardDelta > 25) {
-        const nudged = predictedNow + forwardDelta * 0.65;
+      } else if (delta > 25) {
+        const nudged = predictedNow + delta * 0.65;
         playbackClockRef.current = {
           ...clock,
           basePosMs: nudged,
@@ -668,9 +406,6 @@ export function useVerseSession(): VerseSession {
           durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
           seq: clock.seq + 1,
         };
-        updateHealthyPlayAnchor(nudged);
-      } else {
-        updateHealthyPlayAnchor(predictedNow);
       }
     },
     []
@@ -686,8 +421,6 @@ export function useVerseSession(): VerseSession {
     let resizeSyncTimer: number | null = null;
 
     const triggerImmediateSync = (snap = false) => {
-      outageGlitchRef.current = null;
-      lastHealthyPlayRef.current = null;
       const reqStarted = performance.now();
       const mySeq = ++pollSeqRef.current;
       void getPlaybackState()
@@ -815,12 +548,17 @@ export function useVerseSession(): VerseSession {
     let active = true;
     let timeoutId: number | null = null;
 
-    // Sequential non-overlapping poll loop with sequence numbers so stale IPC replies cannot overwrite newer state.
+    // Sequential backup poll: 2000ms when Tauri WinRT push events drive local players (non-Spotify),
+    // or 450ms when Spotify PKCE or browser preview relies on polling.
     const scheduleNext = () => {
       if (!active) return;
+      const intervalMs =
+        isTauriRuntime() && playbackSourceRef.current !== "spotify"
+          ? BACKUP_POLL_INTERVAL_MS
+          : POLL_INTERVAL_MS;
       timeoutId = window.setTimeout(() => {
         void runPoll();
-      }, POLL_INTERVAL_MS);
+      }, intervalMs);
     };
 
     const runPoll = async () => {
@@ -859,6 +597,7 @@ export function useVerseSession(): VerseSession {
 
   const loadTrackAssets = useCallback(async (pb: PlaybackState, forceRefresh = false) => {
     if (isIdlePlayback(pb)) {
+      inFlightTrackMetaRef.current = "";
       activeTrackKeyRef.current = "";
       activeSongMetaRef.current = "";
       loadedTrackKeyRef.current = "";
@@ -870,15 +609,18 @@ export function useVerseSession(): VerseSession {
 
     const key = `${pb.trackId}::${pb.title}::${pb.artist}`;
     const metaKey = `${pb.title.trim().toLowerCase()}::${pb.artist.trim().toLowerCase()}`;
+    activeTrackKeyRef.current = key;
+    activeSongMetaRef.current = metaKey;
+
     if (!forceRefresh && loadedTrackKeyRef.current === metaKey && metaKey !== "") {
-      activeTrackKeyRef.current = key;
-      activeSongMetaRef.current = metaKey;
+      return;
+    }
+    if (!forceRefresh && inFlightTrackMetaRef.current === metaKey && metaKey !== "") {
       return;
     }
 
+    inFlightTrackMetaRef.current = metaKey;
     const isNewSong = !forceRefresh && loadedTrackKeyRef.current !== metaKey;
-    activeTrackKeyRef.current = key;
-    activeSongMetaRef.current = metaKey;
     const seq = ++lyricsSeqRef.current;
 
     if (isNewSong) {
@@ -921,19 +663,58 @@ export function useVerseSession(): VerseSession {
         });
         setLyricsLoading(false);
       }
+    } finally {
+      if (inFlightTrackMetaRef.current === metaKey) {
+        inFlightTrackMetaRef.current = "";
+      }
     }
   }, []);
 
-  const trackIdentity = hasActiveTrack
-    ? `${playback.trackId}::${playback.title}::${playback.artist}`
+  const songMetaIdentity = hasActiveTrack
+    ? `${playback.title.trim().toLowerCase()}::${playback.artist.trim().toLowerCase()}`
     : "";
 
   const artworkIdentity = getArtworkSrc(playback) ?? "";
 
   useEffect(() => {
+    if (idleClearTimerRef.current !== null) {
+      window.clearTimeout(idleClearTimerRef.current);
+      idleClearTimerRef.current = null;
+    }
+    if (artistDebounceTimerRef.current !== null) {
+      window.clearTimeout(artistDebounceTimerRef.current);
+      artistDebounceTimerRef.current = null;
+    }
+
+    if (songMetaIdentity === "") {
+      idleClearTimerRef.current = window.setTimeout(() => {
+        idleClearTimerRef.current = null;
+        void loadTrackAssets(latestPlaybackRef.current);
+      }, 1200);
+      return () => {
+        if (idleClearTimerRef.current !== null) {
+          window.clearTimeout(idleClearTimerRef.current);
+          idleClearTimerRef.current = null;
+        }
+      };
+    }
+
+    if (!playback.artist.trim()) {
+      artistDebounceTimerRef.current = window.setTimeout(() => {
+        artistDebounceTimerRef.current = null;
+        void loadTrackAssets(latestPlaybackRef.current);
+      }, 150);
+      return () => {
+        if (artistDebounceTimerRef.current !== null) {
+          window.clearTimeout(artistDebounceTimerRef.current);
+          artistDebounceTimerRef.current = null;
+        }
+      };
+    }
+
     void loadTrackAssets(playback);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackIdentity, loadTrackAssets]);
+  }, [songMetaIdentity, loadTrackAssets]);
 
   // Also re-extract palette if artwork arrives slightly after track metadata (e.g. GSMTC thumbnail async load)
   useEffect(() => {
