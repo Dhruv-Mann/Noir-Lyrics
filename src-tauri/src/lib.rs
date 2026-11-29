@@ -14,21 +14,17 @@ use models::{
 use reqwest::Client;
 use spotify::SpotifyService;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use storage::Storage;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const SESSION_DROPOUT_GRACE_MS: u128 = 1500;
-static NEXT_SYNC_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_sync_seq() -> u64 {
-    NEXT_SYNC_SEQ.fetch_add(1, Ordering::Relaxed)
-}
 
 fn stamp_sync_seq(mut pb: PlaybackState) -> PlaybackState {
-    pb.sync_seq = next_sync_seq();
+    if pb.sync_seq == 0 {
+        pb.sync_seq = models::next_sync_seq();
+    }
     pb
 }
 

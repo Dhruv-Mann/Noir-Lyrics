@@ -1,6 +1,14 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_SYNC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a monotonically increasing global IPC sync sequence number.
+pub fn next_sync_seq() -> u64 {
+    NEXT_SYNC_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Cheaply cloneable UTF-8 string (`O(1)` refcount bump) that serializes transparently as a JSON string.
 #[derive(Debug, Clone, PartialEq, Eq)]

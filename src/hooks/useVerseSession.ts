@@ -316,9 +316,11 @@ export function useVerseSession(): VerseSession {
 
       if (next.syncSeq && next.syncSeq < lastBackendSyncSeqRef.current) {
         const seqLag = lastBackendSyncSeqRef.current - next.syncSeq;
-        // Allow concurrent authoritative startup calibration (up to 2 seqs behind) so a racing poll never drops it
+        // Allow concurrent authoritative startup/restart calibration (up to 2 seqs behind) so racing polls never drop it
         const allowStartupAuthoritative =
-          Boolean(next.timelineAuthoritative) && seqLag <= 2 && inStartupWindowForSync;
+          Boolean(next.timelineAuthoritative) &&
+          seqLag <= 2 &&
+          (inStartupWindowForSync || next.positionMs <= 1500);
         if (!allowStartupAuthoritative) {
           return;
         }
@@ -329,9 +331,19 @@ export function useVerseSession(): VerseSession {
 
       setPlayback(next);
 
+      const clock = playbackClockRef.current;
+      const isSongRestart = Boolean(
+        hasTrack &&
+          nextIsPlaying &&
+          next.timelineAuthoritative &&
+          next.positionMs <= 1500 &&
+          clock.songMetaKey === nextSongMeta &&
+          clock.basePosMs > 2500
+      );
+
       if (!hasTrack) {
         trackStartupRef.current = null;
-      } else if (trackStartupRef.current?.songMetaKey !== nextSongMeta) {
+      } else if (trackStartupRef.current?.songMetaKey !== nextSongMeta || isSongRestart) {
         trackStartupRef.current = nextIsPlaying
           ? { songMetaKey: nextSongMeta, startedPerfMs: anchorPerf }
           : null;
@@ -343,7 +355,6 @@ export function useVerseSession(): VerseSession {
           anchorPerf - trackStartupRef.current.startedPerfMs <= 5000
       );
 
-      const clock = playbackClockRef.current;
       const trackChanged = nextTrackKey !== activeTrackKeyRef.current;
       const sameSong = hasTrack && nextSongMeta !== "" && nextSongMeta === clock.songMetaKey;
       const predictedNow = samplePlaybackClockMs(clock, anchorPerf);
@@ -529,14 +540,9 @@ export function useVerseSession(): VerseSession {
 
       outageGlitchRef.current = null;
 
-      // During the first 5s startup window, converge cleanly when non-zero player position drifts >150ms
-      // (while holding un-updated 0ms heartbeats unless >450ms off, preventing startup lock-ahead).
-      const startupDriftThreshold = next.positionMs > 0 ? 150 : 450;
-      if (
-        inStartupWindow &&
-        !next.timelineAuthoritative &&
-        Math.abs(delta) > startupDriftThreshold
-      ) {
+      // During the first 5s startup window, only catch FORWARD on non-authoritative polls (delta > 120).
+      // Never drag backward (delta < 0) unless Rust explicitly marks timelineAuthoritative === true.
+      if (inStartupWindow && !next.timelineAuthoritative && delta > 120) {
         pendingBackwardSeekRef.current = null;
         backwardRegressionStreakRef.current = 0;
         playbackClockRef.current = {
@@ -549,7 +555,7 @@ export function useVerseSession(): VerseSession {
         setPositionMs(next.positionMs);
         updateHealthyPlayAnchor(next.positionMs);
         console.info(
-          `[VERSE][SYNC] Startup calibration snap (${Math.round(predictedNow)}ms -> ${next.positionMs}ms, delta=${Math.round(delta)}ms)`
+          `[VERSE][SYNC] Startup forward calibration (${Math.round(predictedNow)}ms -> ${next.positionMs}ms, delta=+${Math.round(delta)}ms)`
         );
         return;
       }
