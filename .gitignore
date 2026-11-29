@@ -11,6 +11,7 @@ src-tauri/target/
 
 # Internal AI agent / tooling folders & locks
 .agents/
+.brag
 .team/
 .teams/
 .gemini/
