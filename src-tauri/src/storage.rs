@@ -1,18 +1,9 @@
 use crate::models::{unix_timestamp_secs, AppSettings, LyricsResult};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Stored Spotify OAuth tokens in SQLite.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpotifyTokens {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub expires_at: i64,
-}
-
-/// Thread-safe SQLite persistence layer for settings, lyrics cache, and Spotify tokens.
+/// Thread-safe SQLite persistence layer for settings, lyrics cache, and install metadata.
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -57,12 +48,6 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_lyrics_cache_updated_at
                 ON lyrics_cache(updated_at);
-            CREATE TABLE IF NOT EXISTS spotify_tokens (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                access_token TEXT NOT NULL,
-                refresh_token TEXT NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS app_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -93,17 +78,6 @@ impl Storage {
                 let mut settings: AppSettings = serde_json::from_str(&json)
                     .map_err(|e| format!("Failed to parse stored settings: {e}"))?;
                 settings.visual_mode = normalize_visual_mode(&settings.visual_mode);
-                if settings.prefer_source.trim().eq_ignore_ascii_case("demo") {
-                    settings.prefer_source = "auto".to_string();
-                }
-                if settings.spotify_client_id.trim().is_empty() {
-                    if let Ok(env_id) = std::env::var("SPOTIFY_CLIENT_ID") {
-                        let trimmed = env_id.trim().to_string();
-                        if !trimmed.is_empty() {
-                            settings.spotify_client_id = trimmed;
-                        }
-                    }
-                }
                 Ok(settings)
             }
             None => Ok(AppSettings::default()),
@@ -185,62 +159,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Loads stored Spotify tokens if present.
-    pub fn load_spotify_tokens(&self) -> Result<Option<SpotifyTokens>, String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "Storage lock poisoned".to_string())?;
-
-        conn.query_row(
-            "SELECT access_token, refresh_token, expires_at FROM spotify_tokens WHERE id = 1",
-            [],
-            |row| {
-                Ok(SpotifyTokens {
-                    access_token: row.get(0)?,
-                    refresh_token: row.get(1)?,
-                    expires_at: row.get(2)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| format!("Failed to load Spotify tokens: {e}"))
-    }
-
-    /// Saves or updates Spotify tokens in SQLite.
-    pub fn save_spotify_tokens(&self, tokens: &SpotifyTokens) -> Result<(), String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "Storage lock poisoned".to_string())?;
-
-        conn.execute(
-            "INSERT INTO spotify_tokens (id, access_token, refresh_token, expires_at)
-             VALUES (1, ?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET
-                access_token = excluded.access_token,
-                refresh_token = excluded.refresh_token,
-                expires_at = excluded.expires_at",
-            params![tokens.access_token, tokens.refresh_token, tokens.expires_at],
-        )
-        .map_err(|e| format!("Failed to save Spotify tokens: {e}"))?;
-        Ok(())
-    }
-
-    /// Deletes stored Spotify tokens.
-    pub fn clear_spotify_tokens(&self) -> Result<(), String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "Storage lock poisoned".to_string())?;
-
-        conn.execute("DELETE FROM spotify_tokens WHERE id = 1", [])
-            .map_err(|e| format!("Failed to clear Spotify tokens: {e}"))?;
-        Ok(())
-    }
-
     /// Compares `stamp` against the persisted executable build/install stamp and clears stale
-    /// `lyrics_cache` and `settings` whenever a different `.exe` build is launched.
+    /// `lyrics_cache`, `settings`, and legacy tables whenever a different `.exe` build is launched.
     pub fn sync_install_stamp(&self, stamp: &str) -> Result<bool, String> {
         let mut conn = self
             .conn
@@ -267,6 +187,8 @@ impl Storage {
             .map_err(|e| format!("Failed to clear lyrics_cache on new install: {e}"))?;
         tx.execute("DELETE FROM settings", [])
             .map_err(|e| format!("Failed to clear settings on new install: {e}"))?;
+        tx.execute("DROP TABLE IF EXISTS spotify_tokens", [])
+            .map_err(|e| format!("Failed to drop legacy spotify_tokens table: {e}"))?;
         tx.execute(
             "INSERT INTO app_meta (key, value) VALUES ('install_stamp', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -300,7 +222,6 @@ mod tests {
         let storage = Storage::in_memory().expect("in-memory db");
         let defaults = storage.load_settings().expect("load defaults");
         assert_eq!(defaults.visual_mode, "neural");
-        assert_eq!(defaults.prefer_source, "auto");
         assert_eq!(defaults.cinematic_intensity, "medium");
         assert_eq!(defaults.particle_intensity, 0.75);
         assert!(defaults.visual_effects_enabled);
@@ -308,19 +229,19 @@ mod tests {
         let mut custom = defaults;
         custom.visual_mode = "neural".to_string();
         custom.font_scale = 1.25;
-        custom.prefer_source = "apple_music".to_string();
         custom.cinematic_intensity = "insane".to_string();
         custom.particle_intensity = 1.0;
         custom.visual_effects_enabled = false;
+        custom.lyric_offset_ms = 250;
         storage.save_settings(&custom).expect("save settings");
 
         let loaded = storage.load_settings().expect("reload settings");
         assert_eq!(loaded.visual_mode, "neural");
         assert_eq!(loaded.font_scale, 1.25);
-        assert_eq!(loaded.prefer_source, "apple_music");
         assert_eq!(loaded.cinematic_intensity, "insane");
         assert_eq!(loaded.particle_intensity, 1.0);
         assert!(!loaded.visual_effects_enabled);
+        assert_eq!(loaded.lyric_offset_ms, 250);
     }
 
     #[test]
@@ -328,7 +249,8 @@ mod tests {
         let storage = Storage::in_memory().expect("in-memory db");
         {
             let conn = storage.conn.lock().expect("lock");
-            let legacy_json = r#"{"visualMode":"retro","theme":"dark","preferSource":"auto"}"#;
+            let legacy_json =
+                r#"{"visualMode":"retro","theme":"dark","preferSource":"auto","spotifyClientId":"abc"}"#;
             conn.execute(
                 "INSERT INTO settings (id, json) VALUES (1, ?1)",
                 params![legacy_json],
@@ -364,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_cache_and_spotify_tokens_roundtrip() {
+    fn lyrics_cache_roundtrip() {
         let storage = Storage::in_memory().expect("in-memory db");
 
         let result = LyricsResult {
@@ -387,32 +309,13 @@ mod tests {
             .expect("cached entry exists");
         assert!(cached.from_cache);
         assert_eq!(cached.plain_lines, vec!["Line one".to_string()]);
-
-        let tokens = SpotifyTokens {
-            access_token: "acc".to_string(),
-            refresh_token: "ref".to_string(),
-            expires_at: 1_900_000_000,
-        };
-        storage.save_spotify_tokens(&tokens).expect("save tokens");
-        let loaded = storage
-            .load_spotify_tokens()
-            .expect("load tokens")
-            .expect("tokens exist");
-        assert_eq!(loaded.access_token, "acc");
-        assert_eq!(loaded.refresh_token, "ref");
-
-        storage.clear_spotify_tokens().expect("clear tokens");
-        assert!(storage
-            .load_spotify_tokens()
-            .expect("load after clear")
-            .is_none());
     }
 
     #[test]
     fn sync_install_stamp_clears_cache_only_when_stamp_changes() {
         let storage = Storage::in_memory().expect("in-memory db");
 
-        // Seed pre-existing cached lyrics + custom settings (simulating an older install's verse.db).
+        // Seed pre-existing cached lyrics + custom settings + legacy spotify_tokens table.
         let old_lyrics = LyricsResult {
             status: LyricsStatus::Plain,
             source_name: "LRCLIB".to_string(),
@@ -429,12 +332,21 @@ mod tests {
 
         let mut old_settings = AppSettings::default();
         old_settings.lyric_offset_ms = -750;
-        old_settings.prefer_source = "apple_music".to_string();
+        old_settings.font_scale = 1.4;
         storage
             .save_settings(&old_settings)
             .expect("seed old settings");
 
-        // First launch of "build-a": detects no prior stamp -> resets stale cache & settings.
+        {
+            let conn = storage.conn.lock().expect("lock");
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS spotify_tokens (id INTEGER PRIMARY KEY)",
+                [],
+            )
+            .expect("seed legacy table");
+        }
+
+        // First launch of "build-a": detects no prior stamp -> resets stale cache, settings & legacy table.
         let reset_a = storage
             .sync_install_stamp("build-a")
             .expect("sync build-a first run");
@@ -445,7 +357,20 @@ mod tests {
             .is_none());
         let reloaded_defaults = storage.load_settings().expect("load reset settings");
         assert_eq!(reloaded_defaults.lyric_offset_ms, 0);
-        assert_eq!(reloaded_defaults.prefer_source, "auto");
+        assert_eq!(reloaded_defaults.font_scale, 1.0);
+
+        {
+            let conn = storage.conn.lock().expect("lock");
+            let table_exists: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='spotify_tokens'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .expect("check sqlite_master");
+            assert!(table_exists.is_none());
+        }
 
         // User builds new cache + settings during "build-a".
         storage
@@ -466,7 +391,7 @@ mod tests {
             .is_some());
         let preserved_settings = storage.load_settings().expect("load preserved settings");
         assert_eq!(preserved_settings.lyric_offset_ms, -750);
-        assert_eq!(preserved_settings.prefer_source, "apple_music");
+        assert_eq!(preserved_settings.font_scale, 1.4);
 
         // Launching newly installed "build-b" clears previous build's cache & settings.
         let reset_b = storage
@@ -479,6 +404,6 @@ mod tests {
             .is_none());
         let reset_settings_b = storage.load_settings().expect("load settings on build-b");
         assert_eq!(reset_settings_b.lyric_offset_ms, 0);
-        assert_eq!(reset_settings_b.prefer_source, "auto");
+        assert_eq!(reset_settings_b.font_scale, 1.0);
     }
 }

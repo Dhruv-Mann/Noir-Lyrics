@@ -1,6 +1,6 @@
 use crate::models::{unix_timestamp_ms, PlaybackPlayState, PlaybackSource, PlaybackState};
 
-/// Parses macOS AppleScript pipe-delimited output into a `PlaybackState`.
+/// Parses macOS AppleScript pipe-delimited output from Apple Music (`Music.app`) into a `PlaybackState`.
 /// Expected format: `APP|||STATE|||TITLE|||ARTIST|||ALBUM|||DURATION_SEC|||POSITION_SEC|||ARTWORK_URL`
 #[allow(dead_code)]
 pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
@@ -15,6 +15,9 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
     }
 
     let app_name = parts[0].trim();
+    if !app_name.eq_ignore_ascii_case("music") && !app_name.eq_ignore_ascii_case("apple music") {
+        return None;
+    }
     let state_str = parts[1].trim();
     if state_str.eq_ignore_ascii_case("stopped") {
         return None;
@@ -23,7 +26,7 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
     let is_playing = state_str.eq_ignore_ascii_case("playing");
     let title = parts[2].trim().to_string();
     let artist = parts[3].trim().to_string();
-    if title.is_empty() && artist.is_empty() {
+    if title.is_empty() {
         return None;
     }
 
@@ -36,14 +39,8 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
         }
     };
 
-    // Spotify desktop returns track duration in milliseconds; Music.app returns seconds.
     let raw_dur = parts[5].trim().parse::<f64>().unwrap_or(0.0).max(0.0);
-    let is_spotify = app_name.eq_ignore_ascii_case("spotify");
-    let duration_ms = if is_spotify && raw_dur > 10_000.0 {
-        raw_dur as u64
-    } else {
-        (raw_dur * 1000.0) as u64
-    };
+    let duration_ms = (raw_dur * 1000.0) as u64;
 
     let raw_pos = parts[6].trim().parse::<f64>().unwrap_or(0.0).max(0.0);
     let mut position_ms = (raw_pos * 1000.0) as u64;
@@ -57,24 +54,8 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
         .map(str::to_string);
 
-    let (source, source_app, prefix, status_msg) = if is_spotify {
-        (
-            PlaybackSource::SystemMedia,
-            Some("Spotify".to_string()),
-            "spotify-mac",
-            "Live via Spotify (macOS)".to_string(),
-        )
-    } else {
-        (
-            PlaybackSource::AppleMusic,
-            Some("Apple Music".to_string()),
-            "apple-music",
-            "Live via Apple Music (macOS Music.app)".to_string(),
-        )
-    };
-
     Some(PlaybackState {
-        source,
+        source: PlaybackSource::AppleMusic,
         is_playing,
         playback_status: if is_playing {
             PlaybackPlayState::Playing
@@ -82,7 +63,7 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
             PlaybackPlayState::Paused
         },
         track_id: format!(
-            "{prefix}:{}:{}",
+            "apple-music:{}:{}",
             title.to_ascii_lowercase(),
             artist.to_ascii_lowercase()
         ),
@@ -95,8 +76,8 @@ pub fn parse_macos_applescript_output(raw: &str) -> Option<PlaybackState> {
         artwork_url,
         artwork_base64: None,
         timestamp_unix_ms: unix_timestamp_ms(),
-        source_app,
-        status_message: Some(status_msg),
+        source_app: Some("Apple Music".to_string()),
+        status_message: Some("Live via Apple Music (macOS Music.app)".to_string()),
         sync_seq: 0,
         timeline_authoritative: false,
     })
@@ -107,17 +88,15 @@ mod imp {
     use super::parse_macos_applescript_output;
     use crate::models::PlaybackState;
 
-    pub async fn query_media(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
-        tokio::task::spawn_blocking(move || query_media_sync(apple_music_only))
+    pub async fn query_apple_music() -> Result<Option<PlaybackState>, String> {
+        tokio::task::spawn_blocking(query_apple_music_sync)
             .await
             .map_err(|e| format!("macOS media query failed: {e}"))?
     }
 
-    fn query_media_sync(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
-        // Single osascript invocation checks running processes via System Events (never launches apps)
-        // and prioritizes whichever of Music.app or Spotify.app is actively playing.
-        let script = if apple_music_only {
-            r#"
+    fn query_apple_music_sync() -> Result<Option<PlaybackState>, String> {
+        // Single osascript invocation checks running processes via System Events (never launches apps).
+        let script = r#"
 tell application "System Events"
     set musicRunning to (name of processes) contains "Music"
 end tell
@@ -130,52 +109,7 @@ if musicRunning then
     end tell
 end if
 return "NONE"
-"#
-        } else {
-            r#"
-tell application "System Events"
-    set procNames to name of processes
-    set spotifyRunning to procNames contains "Spotify"
-    set musicRunning to procNames contains "Music"
-end tell
-
-set pausedCandidate to "NONE"
-
-if spotifyRunning then
-    tell application "Spotify"
-        set st to player state as string
-        if st is not "stopped" then
-            set artUrl to ""
-            try
-                set artUrl to artwork url of current track
-            end try
-            set payload to "Spotify|||" & st & "|||" & (name of current track) & "|||" & (artist of current track) & "|||" & (album of current track) & "|||" & ((duration of current track) as string) & "|||" & ((player position) as string) & "|||" & artUrl
-            if st is "playing" then
-                return payload
-            end if
-            set pausedCandidate to payload
-        end if
-    end tell
-end if
-
-if musicRunning then
-    tell application "Music"
-        set st to player state as string
-        if st is not "stopped" then
-            set payload to "Music|||" & st & "|||" & (name of current track) & "|||" & (artist of current track) & "|||" & (album of current track) & "|||" & ((duration of current track) as string) & "|||" & ((player position) as string) & "|||"
-            if st is "playing" then
-                return payload
-            end if
-            if pausedCandidate is "NONE" then
-                set pausedCandidate to payload
-            end if
-        end if
-    end tell
-end if
-
-return pausedCandidate
-"#
-        };
+"#;
 
         let out = std::process::Command::new("osascript")
             .args(["-e", script])
@@ -195,21 +129,16 @@ return pausedCandidate
 mod imp {
     use crate::models::PlaybackState;
 
-    pub async fn query_media(_apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    #[allow(dead_code)]
+    pub async fn query_apple_music() -> Result<Option<PlaybackState>, String> {
         Ok(None)
     }
-}
-
-/// Queries active macOS media apps (`Spotify` and `Music.app`), prioritizing playing tracks.
-#[allow(dead_code)]
-pub async fn get_active_media() -> Result<Option<PlaybackState>, String> {
-    imp::query_media(false).await
 }
 
 /// Queries specifically for Apple Music (`Music.app`) on macOS.
 #[allow(dead_code)]
 pub async fn get_apple_music_media() -> Result<Option<PlaybackState>, String> {
-    imp::query_media(true).await
+    imp::query_apple_music().await
 }
 
 #[cfg(test)]
@@ -217,14 +146,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_macos_spotify_and_music_outputs() {
-        let spotify_raw = "Spotify|||playing|||Midnight Telemetry|||Kaelen Vance|||Signal & Silence|||198000|||42.5|||https://i.scdn.co/image/demo";
-        let sp = parse_macos_applescript_output(spotify_raw).expect("spotify parsed");
-        assert_eq!(sp.source, PlaybackSource::SystemMedia);
-        assert!(sp.is_playing);
-        assert_eq!(sp.duration_ms, 198_000);
-        assert_eq!(sp.position_ms, 42_500);
-        assert_eq!(sp.artwork_url.as_deref(), Some("https://i.scdn.co/image/demo"));
+    fn parses_macos_apple_music_output() {
+        let spotify_raw = "Spotify|||playing|||Midnight Telemetry|||Kaelen Vance|||Signal & Silence|||198000|||42.5|||";
+        assert!(parse_macos_applescript_output(spotify_raw).is_none());
 
         let music_raw = "Music|||paused|||Glass Cathedral|||Sable & Echo|||Nocturne|||212.4|||15.0|||";
         let am = parse_macos_applescript_output(music_raw).expect("music parsed");

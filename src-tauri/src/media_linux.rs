@@ -7,67 +7,10 @@ pub fn is_apple_music_linux_player(player_name: &str) -> bool {
     lower.contains("apple") || lower.contains("cider")
 }
 
-/// Maps an MPRIS bus/player identifier into a friendly app display name.
+/// Parses `playerctl -a metadata --format '{{playerName}}|||{{status}}|||{{xesam:title}}|||{{xesam:artist}}|||{{xesam:album}}|||{{mpris:length}}|||{{position}}|||{{mpris:artUrl}}'` output for Apple Music / Cider.
 #[allow(dead_code)]
-pub fn friendly_linux_player_name(raw_name: &str) -> String {
-    let clean = raw_name
-        .trim()
-        .trim_start_matches("org.mpris.MediaPlayer2.")
-        .split('.')
-        .next()
-        .unwrap_or(raw_name)
-        .trim();
-    let lower = clean.to_ascii_lowercase();
-    if lower.contains("spotify") {
-        "Spotify".to_string()
-    } else if lower.contains("cider") || lower.contains("apple") {
-        "Apple Music".to_string()
-    } else if lower.contains("vlc") {
-        "VLC".to_string()
-    } else if lower.contains("firefox") {
-        "Firefox".to_string()
-    } else if lower.contains("chromium") {
-        "Chromium".to_string()
-    } else if lower.contains("chrome") {
-        "Google Chrome".to_string()
-    } else if lower.contains("rhythmbox") {
-        "Rhythmbox".to_string()
-    } else if lower.contains("strawberry") {
-        "Strawberry".to_string()
-    } else if clean.is_empty() {
-        "System Media".to_string()
-    } else {
-        let mut chars = clean.chars();
-        match chars.next() {
-            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-            None => "System Media".to_string(),
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn player_priority(player_name: &str, is_playing: bool) -> (u8, u8) {
-    let play_score = if is_playing { 2 } else { 1 };
-    let lower = player_name.to_ascii_lowercase();
-    let app_score = if lower.contains("spotify") || is_apple_music_linux_player(&lower) {
-        3
-    } else if lower.contains("rhythmbox")
-        || lower.contains("strawberry")
-        || lower.contains("amberol")
-        || lower.contains("tidal")
-        || lower.contains("vlc")
-    {
-        2
-    } else {
-        1
-    };
-    (play_score, app_score)
-}
-
-/// Parses `playerctl -a metadata --format '{{playerName}}|||{{status}}|||{{xesam:title}}|||{{xesam:artist}}|||{{xesam:album}}|||{{mpris:length}}|||{{position}}|||{{mpris:artUrl}}'` output.
-#[allow(dead_code)]
-pub fn parse_playerctl_output(raw: &str, apple_music_only: bool) -> Option<PlaybackState> {
-    let mut best: Option<((u8, u8), PlaybackState)> = None;
+pub fn parse_playerctl_output(raw: &str) -> Option<PlaybackState> {
+    let mut best: Option<(bool, PlaybackState)> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -81,18 +24,13 @@ pub fn parse_playerctl_output(raw: &str, apple_music_only: bool) -> Option<Playb
 
         let player_raw = parts[0].trim();
         let status = parts[1].trim();
-        if status.eq_ignore_ascii_case("Stopped") {
-            continue;
-        }
-
-        let is_apple = is_apple_music_linux_player(player_raw);
-        if apple_music_only && !is_apple {
+        if status.eq_ignore_ascii_case("Stopped") || !is_apple_music_linux_player(player_raw) {
             continue;
         }
 
         let title = parts[2].trim();
         let artist = parts[3].trim();
-        if title.is_empty() && artist.is_empty() {
+        if title.is_empty() {
             continue;
         }
 
@@ -130,28 +68,14 @@ pub fn parse_playerctl_output(raw: &str, apple_music_only: bool) -> Option<Playb
             }
         };
 
-        let friendly = friendly_linux_player_name(player_raw);
-        let (source, status_message) = if is_apple {
-            (
-                PlaybackSource::AppleMusic,
-                Some(format!("Live via {friendly} (Linux MPRIS)")),
-            )
-        } else {
-            (
-                PlaybackSource::SystemMedia,
-                Some(format!("Live via {friendly} (Linux MPRIS)")),
-            )
-        };
-
         let track_id = format!(
-            "{}:{}:{}",
-            if is_apple { "apple-music" } else { "mpris" },
+            "apple-music:{}:{}",
             title.to_ascii_lowercase(),
             artist.to_ascii_lowercase()
         );
 
         let candidate = PlaybackState {
-            source,
+            source: PlaybackSource::AppleMusic,
             is_playing,
             playback_status: if is_playing {
                 PlaybackPlayState::Playing
@@ -168,16 +92,17 @@ pub fn parse_playerctl_output(raw: &str, apple_music_only: bool) -> Option<Playb
             artwork_url,
             artwork_base64: None,
             timestamp_unix_ms: unix_timestamp_ms(),
-            source_app: Some(friendly),
-            status_message,
+            source_app: Some("Apple Music".to_string()),
+            status_message: Some("Live via Apple Music (Linux MPRIS)".to_string()),
             sync_seq: 0,
             timeline_authoritative: false,
         };
 
-        let prio = player_priority(player_raw, is_playing);
-        match &best {
-            Some((best_prio, _)) if *best_prio >= prio => {}
-            _ => best = Some((prio, candidate)),
+        if is_playing {
+            return Some(candidate);
+        }
+        if best.is_none() {
+            best = Some((is_playing, candidate));
         }
     }
 
@@ -230,13 +155,13 @@ mod imp {
     use super::*;
     use std::process::Command;
 
-    pub async fn query_media(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
-        tokio::task::spawn_blocking(move || query_media_sync(apple_music_only))
+    pub async fn query_apple_music() -> Result<Option<PlaybackState>, String> {
+        tokio::task::spawn_blocking(query_apple_music_sync)
             .await
             .map_err(|e| format!("Linux MPRIS task failed: {e}"))?
     }
 
-    fn query_media_sync(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    fn query_apple_music_sync() -> Result<Option<PlaybackState>, String> {
         // Fast path: `playerctl` handles all MPRIS2 players in one command.
         if let Ok(out) = Command::new("playerctl")
             .args([
@@ -249,17 +174,16 @@ mod imp {
         {
             if out.status.success() {
                 let raw = String::from_utf8_lossy(&out.stdout);
-                if let Some(pb) = parse_playerctl_output(&raw, apple_music_only) {
+                if let Some(pb) = parse_playerctl_output(&raw) {
                     return Ok(Some(pb));
                 }
             }
         }
 
-        // Fallback: `gdbus` (pre-installed on almost every GNOME/GTK Linux distro).
-        query_via_gdbus(apple_music_only)
+        query_via_gdbus()
     }
 
-    fn query_via_gdbus(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    fn query_via_gdbus() -> Result<Option<PlaybackState>, String> {
         let names_out = match Command::new("gdbus")
             .args([
                 "call",
@@ -278,17 +202,11 @@ mod imp {
         };
 
         let names_raw = String::from_utf8_lossy(&names_out.stdout);
-        let mut bus_names: Vec<String> = Vec::new();
-        for token in names_raw.split('\'') {
-            if token.starts_with("org.mpris.MediaPlayer2.") {
-                bus_names.push(token.to_string());
-            }
-        }
+        let mut fallback: Option<PlaybackState> = None;
 
-        let mut best: Option<((u8, u8), PlaybackState)> = None;
-        for bus in bus_names {
-            let is_apple = is_apple_music_linux_player(&bus);
-            if apple_music_only && !is_apple {
+        for token in names_raw.split('\'') {
+            if !token.starts_with("org.mpris.MediaPlayer2.") || !is_apple_music_linux_player(token)
+            {
                 continue;
             }
 
@@ -297,7 +215,7 @@ mod imp {
                     "call",
                     "--session",
                     "--dest",
-                    &bus,
+                    token,
                     "--object-path",
                     "/org/mpris/MediaPlayer2",
                     "--method",
@@ -322,7 +240,7 @@ mod imp {
             let is_playing = status.eq_ignore_ascii_case("Playing");
             let title = extract_gvariant_string(&raw, "'xesam:title'").unwrap_or_default();
             let artist = extract_gvariant_string(&raw, "'xesam:artist'").unwrap_or_default();
-            if title.is_empty() && artist.is_empty() {
+            if title.is_empty() {
                 continue;
             }
 
@@ -339,28 +257,14 @@ mod imp {
             let artwork_url = extract_gvariant_string(&raw, "'mpris:artUrl'")
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
 
-            let friendly = friendly_linux_player_name(&bus);
-            let (source, status_message) = if is_apple {
-                (
-                    PlaybackSource::AppleMusic,
-                    Some(format!("Live via {friendly} (Linux MPRIS)")),
-                )
-            } else {
-                (
-                    PlaybackSource::SystemMedia,
-                    Some(format!("Live via {friendly} (Linux MPRIS)")),
-                )
-            };
-
             let track_id = format!(
-                "{}:{}:{}",
-                if is_apple { "apple-music" } else { "mpris" },
+                "apple-music:{}:{}",
                 title.to_ascii_lowercase(),
                 artist.to_ascii_lowercase()
             );
 
             let candidate = PlaybackState {
-                source,
+                source: PlaybackSource::AppleMusic,
                 is_playing,
                 playback_status: if is_playing {
                     PlaybackPlayState::Playing
@@ -377,20 +281,21 @@ mod imp {
                 artwork_url,
                 artwork_base64: None,
                 timestamp_unix_ms: unix_timestamp_ms(),
-                source_app: Some(friendly),
-                status_message,
+                source_app: Some("Apple Music".to_string()),
+                status_message: Some("Live via Apple Music (Linux MPRIS)".to_string()),
                 sync_seq: 0,
                 timeline_authoritative: false,
             };
 
-            let prio = player_priority(&bus, is_playing);
-            match &best {
-                Some((best_prio, _)) if *best_prio >= prio => {}
-                _ => best = Some((prio, candidate)),
+            if is_playing {
+                return Ok(Some(candidate));
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
             }
         }
 
-        Ok(best.map(|(_, st)| st))
+        Ok(fallback)
     }
 }
 
@@ -398,21 +303,16 @@ mod imp {
 mod imp {
     use crate::models::PlaybackState;
 
-    pub async fn query_media(_apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    #[allow(dead_code)]
+    pub async fn query_apple_music() -> Result<Option<PlaybackState>, String> {
         Ok(None)
     }
-}
-
-/// Queries active MPRIS2 media players on Linux (`playerctl` with `gdbus` fallback).
-#[allow(dead_code)]
-pub async fn get_active_media() -> Result<Option<PlaybackState>, String> {
-    imp::query_media(false).await
 }
 
 /// Queries specifically for Apple Music / Cider MPRIS sessions on Linux.
 #[allow(dead_code)]
 pub async fn get_apple_music_media() -> Result<Option<PlaybackState>, String> {
-    imp::query_media(true).await
+    imp::query_apple_music().await
 }
 
 #[cfg(test)]
@@ -420,33 +320,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_playerctl_prioritizing_playing_music_app() {
+    fn detects_cider_apple_music_on_linux() {
         let raw = "\
-chromium|||Paused|||Random Video|||Creator||||||120000000|||5000000|||
-spotify|||Playing|||Midnight Telemetry|||Kaelen Vance|||Signal & Silence|||198000000|||42000000|||https://i.scdn.co/image/abc
+spotify|||Playing|||Other Track|||Other Artist|||Album|||180000000|||20000000|||
+cider|||Playing|||Glass Cathedral|||Sable & Echo|||Nocturne|||212000000|||15000000|||https://is1-ssl.mzstatic.com/art.jpg
 ";
-        let pb = parse_playerctl_output(raw, false).expect("should pick playing spotify");
-        assert_eq!(pb.source, PlaybackSource::SystemMedia);
-        assert!(pb.is_playing);
-        assert_eq!(pb.title, "Midnight Telemetry");
-        assert_eq!(pb.artist, "Kaelen Vance");
-        assert_eq!(pb.duration_ms, 198_000);
-        assert_eq!(pb.position_ms, 42_000);
-        assert_eq!(pb.source_app.as_deref(), Some("Spotify"));
-        assert_eq!(pb.artwork_url.as_deref(), Some("https://i.scdn.co/image/abc"));
+        let pb = parse_playerctl_output(raw).expect("should match apple music / cider");
+        assert_eq!(pb.source, PlaybackSource::AppleMusic);
+        assert_eq!(pb.source_app.as_deref(), Some("Apple Music"));
+        assert_eq!(pb.title, "Glass Cathedral");
     }
 
     #[test]
-    fn detects_cider_apple_music_on_linux() {
-        let raw = "cider|||Playing|||Glass Cathedral|||Sable & Echo|||Nocturne|||212000000|||15000000|||https://is1-ssl.mzstatic.com/art.jpg\n";
-        let pb = parse_playerctl_output(raw, true).expect("should match apple music filter");
-        assert_eq!(pb.source, PlaybackSource::AppleMusic);
-        assert_eq!(pb.source_app.as_deref(), Some("Apple Music"));
+    fn ignores_non_apple_players_on_linux() {
+        let raw = "spotify|||Playing|||Midnight Telemetry|||Kaelen Vance|||Signal & Silence|||198000000|||42000000|||\n";
+        assert!(parse_playerctl_output(raw).is_none());
     }
 
     #[test]
     fn extracts_gdbus_gvariant_fields() {
-        let sample = "({'PlaybackStatus': <'Playing'>, 'Position': <int64 42000000>, 'Metadata': <{'mpris:length': <uint64 198000000>, 'xesam:title': <'Velvet Telemetry'>, 'xesam:artist': <['Soren Hale']>, 'mpris:artUrl': <'https://i.scdn.co/image/xyz'>}>},)";
+        let sample = "({'PlaybackStatus': <'Playing'>, 'Position': <int64 42000000>, 'Metadata': <{'mpris:length': <uint64 198000000>, 'xesam:title': <'Velvet Telemetry'>, 'xesam:artist': <['Soren Hale']>, 'mpris:artUrl': <'https://is1-ssl.mzstatic.com/xyz.jpg'>}>},)";
         assert_eq!(
             extract_gvariant_string(sample, "'PlaybackStatus'").as_deref(),
             Some("Playing")

@@ -8,12 +8,9 @@ import type {
   CinematicIntensity,
   LyricsCandidate,
   LyricsResult,
-  PlaybackSource,
   PlaybackState,
   PlatformCapabilities,
-  PreferSource,
   ResolvedTheme,
-  SpotifyStatus,
 } from "../types/verse";
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -27,8 +24,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reducedMotion: false,
   alwaysOnTop: false,
   compactMode: false,
-  preferSource: "auto",
-  spotifyClientId: "",
   showWordSync: true,
   fontScale: 1.0,
   lyricOffsetMs: 0,
@@ -228,19 +223,6 @@ export async function listenWindowFocusChanged(
   }
 }
 
-export async function listenSpotifyStatusChanged(
-  callback: (status: SpotifyStatus) => void
-): Promise<UnlistenFn | null> {
-  if (!isTauriRuntime()) return null;
-  try {
-    return await listen<SpotifyStatus>("spotify-status-changed", (event) => {
-      callback(event.payload);
-    });
-  } catch {
-    return null;
-  }
-}
-
 export async function listenPlaybackStateChanged(
   callback: (state: PlaybackState) => void
 ): Promise<UnlistenFn | null> {
@@ -260,47 +242,14 @@ export async function listenPlaybackStateChanged(
 
 const PREVIEW_SETTINGS_KEY = "verse.preview.settings.v1";
 
-const previewState = {
-  preferSource: "auto" as PreferSource,
-  spotifyClientId: "",
-};
-
-function normalizePreferSource(source?: string | null): PreferSource {
-  switch ((source ?? "").trim().toLowerCase()) {
-    case "system":
-      return "system";
-    case "spotify":
-      return "spotify";
-    case "apple_music":
-      return "apple_music";
-    default:
-      return "auto";
-  }
-}
-
 function getPreviewPlaybackState(): PlaybackState {
-  const prefer = previewState.preferSource;
-  const label =
-    prefer === "apple_music"
-      ? "Apple Music"
-      : prefer === "spotify"
-      ? "Spotify"
-      : prefer === "system"
-      ? "System Media"
-      : "Desktop Audio";
-  const source: PlaybackSource =
-    prefer === "apple_music"
-      ? "appleMusic"
-      : prefer === "spotify"
-      ? "spotify"
-      : "systemMedia";
   return {
-    source,
+    source: "appleMusic",
     isPlaying: false,
     playbackStatus: "idle",
-    trackId: `idle:${source}`,
-    title: "Waiting for Desktop Playback",
-    artist: label,
+    trackId: "idle:appleMusic",
+    title: "Waiting for Apple Music",
+    artist: "Apple Music",
     album: null,
     durationMs: 0,
     positionMs: 0,
@@ -308,8 +257,8 @@ function getPreviewPlaybackState(): PlaybackState {
     artworkUrl: null,
     artworkBase64: null,
     timestampUnixMs: Date.now(),
-    sourceApp: label,
-    statusMessage: `Launch the VERSE desktop app to sync live playback from ${label}.`,
+    sourceApp: "Apple Music",
+    statusMessage: "Launch the VERSE desktop app and play a song in Apple Music to visualize lyrics.",
   };
 }
 
@@ -322,16 +271,6 @@ export async function getPlaybackState(): Promise<PlaybackState> {
     return getPreviewPlaybackState();
   }
   return invoke<PlaybackState>("get_playback_state");
-}
-
-export async function setPlaybackSource(
-  source: PreferSource
-): Promise<PlaybackState> {
-  if (!isTauriRuntime()) {
-    previewState.preferSource = normalizePreferSource(source);
-    return getPreviewPlaybackState();
-  }
-  return invoke<PlaybackState>("set_playback_source", { source });
 }
 
 export async function fetchLyrics(params: {
@@ -433,16 +372,12 @@ export async function getSettings(): Promise<AppSettings> {
       const raw = localStorage.getItem(PREVIEW_SETTINGS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<AppSettings>;
-        const merged: AppSettings = {
+        return {
           ...DEFAULT_SETTINGS,
           ...parsed,
           ...fx,
-          preferSource: normalizePreferSource(parsed.preferSource),
           visualMode: normalizeVisualMode(parsed.visualMode),
         };
-        previewState.preferSource = merged.preferSource;
-        previewState.spotifyClientId = merged.spotifyClientId;
-        return merged;
       }
     } catch {
       // Ignore storage errors
@@ -454,7 +389,6 @@ export async function getSettings(): Promise<AppSettings> {
     ...DEFAULT_SETTINGS,
     ...loaded,
     ...fx,
-    preferSource: normalizePreferSource(loaded.preferSource),
     visualMode: normalizeVisualMode(loaded.visualMode),
   };
 }
@@ -462,7 +396,6 @@ export async function getSettings(): Promise<AppSettings> {
 export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
   const normalized: AppSettings = {
     ...settings,
-    preferSource: normalizePreferSource(settings.preferSource),
     visualMode: normalizeVisualMode(settings.visualMode),
   };
   saveStudioFxPrefs({
@@ -473,8 +406,6 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
   });
 
   if (!isTauriRuntime()) {
-    previewState.preferSource = normalized.preferSource;
-    previewState.spotifyClientId = normalized.spotifyClientId;
     try {
       localStorage.setItem(PREVIEW_SETTINGS_KEY, JSON.stringify(normalized));
     } catch {
@@ -494,57 +425,14 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
   };
 }
 
-export async function getSpotifyStatus(): Promise<SpotifyStatus> {
-  if (!isTauriRuntime()) {
-    return {
-      configured: Boolean(previewState.spotifyClientId.trim()),
-      connected: false,
-      expiresAtUnix: null,
-      lastError: null,
-      redirectUri: "http://127.0.0.1:43821/callback",
-    };
-  }
-  return invoke<SpotifyStatus>("get_spotify_status");
-}
-
-export async function startSpotifyAuth(clientId: string): Promise<SpotifyStatus> {
-  if (!isTauriRuntime()) {
-    previewState.spotifyClientId = clientId.trim();
-    return {
-      configured: Boolean(previewState.spotifyClientId),
-      connected: false,
-      expiresAtUnix: null,
-      lastError:
-        "Spotify OAuth PKCE callback listener (127.0.0.1:43821) requires running inside the VERSE Tauri desktop app.",
-      redirectUri: "http://127.0.0.1:43821/callback",
-    };
-  }
-  return invoke<SpotifyStatus>("start_spotify_auth", { clientId });
-}
-
-export async function disconnectSpotify(): Promise<SpotifyStatus> {
-  if (!isTauriRuntime()) {
-    return {
-      configured: Boolean(previewState.spotifyClientId),
-      connected: false,
-      expiresAtUnix: null,
-      lastError: null,
-      redirectUri: "http://127.0.0.1:43821/callback",
-    };
-  }
-  return invoke<SpotifyStatus>("disconnect_spotify");
-}
-
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
   if (!isTauriRuntime()) {
     return {
       os: "browser-preview",
-      gsmtcSupported: false,
       appleMusicSupported: false,
-      spotifyPkceSupported: false,
       appDataDir: "Browser localStorage (Preview)",
       limitations: [
-        "Browser preview does not support native OS media hooks; launch the VERSE desktop app for Apple Music, Windows GSMTC, and Spotify PKCE.",
+        "Browser preview does not support native OS media hooks; launch the VERSE desktop app for live Apple Music sync.",
       ],
     };
   }

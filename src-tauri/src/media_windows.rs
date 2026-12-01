@@ -8,6 +8,32 @@ pub fn is_apple_music_app_id(app_id: &str) -> bool {
     lower.contains("applemusic") || lower.contains("apple.music")
 }
 
+/// Normalizes Apple Music WinRT GSMTC metadata where the artist field sometimes carries `"Artist — Album"`.
+pub fn normalize_apple_music_metadata(
+    raw_artist: &str,
+    raw_album: Option<String>,
+) -> (String, Option<String>) {
+    let trimmed = raw_artist.trim();
+    for sep in [" \u{2014} ", " \u{2013} "] {
+        if let Some((left, right)) = trimmed.split_once(sep) {
+            let clean_artist = left.trim();
+            let parsed_album = right.trim();
+            let artist = if clean_artist.is_empty() {
+                trimmed.to_string()
+            } else {
+                clean_artist.to_string()
+            };
+            let album = if raw_album.is_none() && !parsed_album.is_empty() {
+                Some(parsed_album.to_string())
+            } else {
+                raw_album
+            };
+            return (artist, album);
+        }
+    }
+    (trimmed.to_string(), raw_album)
+}
+
 #[cfg(any(target_os = "windows", test))]
 struct PendingBackwardSeek {
     raw_pos_ms: u64,
@@ -45,6 +71,7 @@ fn resolve_timeline_position(
     winrt_delta_ms: Option<u64>,
     last_updated_100ns: Option<i64>,
     now: Instant,
+    wasapi_audio_active: Option<bool>,
 ) -> (u64, PlaybackPlayState, bool) {
     const STARTUP_CALIBRATION_MS: u64 = 5_000;
     const STARTUP_MAX_FRESH_DELTA_MS: u64 = 1_800;
@@ -156,7 +183,9 @@ fn resolve_timeline_position(
                 let is_carryover = prev.ignored_stale_timestamp.is_some()
                     && last_updated_100ns == prev.ignored_stale_timestamp
                     && raw_pos_ms > 5_000;
-                if raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS || is_carryover {
+                let motion_started = raw_pos_ms > AUDIO_START_MOTION_THRESHOLD_MS && !is_carryover;
+                let hardware_audio_started = wasapi_audio_active == Some(true);
+                if !motion_started && !hardware_audio_started {
                     next_awaiting_audio_start = true;
                     next_track_started_at = now;
                     next_startup_active = true;
@@ -168,11 +197,12 @@ fn resolve_timeline_position(
                         raw_pos_ms
                     }
                 } else {
-                    // First real audio movement (> 250ms and not Track A carryover): unlock clock authoritatively.
+                    // Unlocked by WASAPI speaker output or GSMTC position movement (> 250ms and not Track A carryover).
                     next_awaiting_audio_start = false;
                     next_track_started_at = now;
                     next_startup_active = true;
                     authoritative = true;
+                    let base_pos = if is_carryover { 0 } else { raw_pos_ms };
                     let valid_delta = if last_updated_100ns != next_ignored_stale {
                         safe_delta
                             .filter(|&d| d <= STARTUP_MAX_FRESH_DELTA_MS)
@@ -180,9 +210,9 @@ fn resolve_timeline_position(
                     } else {
                         0
                     };
-                    let started_pos = raw_pos_ms.saturating_add(valid_delta);
+                    let started_pos = base_pos.saturating_add(valid_delta);
                     eprintln!(
-                        "[VERSE][SYNC][media_windows] Audio start detected on '{track_id}': raw={raw_pos_ms}ms, delta={valid_delta}ms -> {started_pos}ms"
+                        "[VERSE][SYNC][media_windows] Audio start detected on '{track_id}': raw={raw_pos_ms}ms, wasapi={wasapi_audio_active:?}, delta={valid_delta}ms -> {started_pos}ms"
                     );
                     started_pos
                 }
@@ -291,7 +321,11 @@ fn resolve_timeline_position(
                     || (winrt_timestamp_changed && candidate.saturating_add(1_800) < prev_est)
                     || (prev.last_pos_ms > 4500
                         && candidate.saturating_add(2400) < prev_est
-                        && raw_pos_ms < prev.raw_pos_ms);
+                        && raw_pos_ms < prev.raw_pos_ms)
+                    || prev.pending_backward.as_ref().is_some_and(|pb| {
+                        raw_pos_ms.abs_diff(pb.raw_pos_ms) <= 1500
+                            && candidate.saturating_add(1500) < prev_est
+                    });
 
                 let is_real_forward_seek = raw_pos_ms > prev_est.saturating_add(1200);
 
@@ -327,7 +361,10 @@ fn resolve_timeline_position(
                             next_startup_active = true;
                         }
                         authoritative = true;
-                        if raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS && end_ms > 0 {
+                        if raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS
+                            && end_ms > 0
+                            && wasapi_audio_active != Some(true)
+                        {
                             next_awaiting_audio_start = true;
                             resolved_status = PlaybackPlayState::Buffering;
                             0
@@ -371,8 +408,11 @@ fn resolve_timeline_position(
             let same_as_prev_ts = last_updated_100ns.is_some()
                 && last_updated_100ns == prev_last_updated_100ns;
             let is_carryover = had_prev_track && same_as_prev_ts && raw_pos_ms > 5_000;
+            let needs_motion_gate = (raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS || is_carryover)
+                && end_ms > 0
+                && wasapi_audio_active != Some(true);
 
-            let resolved = if (raw_pos_ms <= AUDIO_START_MOTION_THRESHOLD_MS || is_carryover) && end_ms > 0 {
+            let resolved = if needs_motion_gate {
                 next_startup_active = true;
                 next_awaiting_audio_start = true;
                 resolved_status = PlaybackPlayState::Buffering;
@@ -384,7 +424,10 @@ fn resolve_timeline_position(
             } else if had_prev_track || raw_pos_ms <= STARTUP_CALIBRATION_MS {
                 next_startup_active = true;
                 let stale_delta = safe_delta.is_some_and(|d| d > STARTUP_MAX_FRESH_DELTA_MS);
-                if same_as_prev_ts || stale_delta {
+                if is_carryover {
+                    next_ignored_stale = last_updated_100ns;
+                    0
+                } else if same_as_prev_ts || stale_delta {
                     next_ignored_stale = last_updated_100ns;
                     raw_pos_ms
                 } else if let Some(d) = safe_delta {
@@ -435,7 +478,10 @@ fn resolve_timeline_position(
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{is_apple_music_app_id, resolve_timeline_position, TimelineTracker};
+    use super::{
+        is_apple_music_app_id, normalize_apple_music_metadata, resolve_timeline_position,
+        TimelineTracker,
+    };
     use crate::models::{
         next_sync_seq, unix_timestamp_ms, PlaybackPlayState, PlaybackSource, PlaybackState,
         SharedStr,
@@ -443,6 +489,7 @@ mod imp {
     use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
     use std::sync::{mpsc, Mutex};
     use std::time::{Duration, Instant};
+    use windows::core::Interface;
     use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
     use windows::Media::Control::{
         CurrentSessionChangedEventArgs,
@@ -456,6 +503,92 @@ mod imp {
         TimelinePropertiesChangedEventArgs,
     };
     use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2,
+        IAudioSessionEnumerator, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
+    };
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init_multithreaded() -> Option<Self> {
+            const RPC_E_CHANGED_MODE_CODE: i32 = -2147417850_i32; // 0x80010106
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_ok() {
+                Some(Self { should_uninit: true })
+            } else if hr.0 == RPC_E_CHANGED_MODE_CODE {
+                Some(Self {
+                    should_uninit: false,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn query_apple_music_wasapi_active() -> Option<bool> {
+        let _com = ComInitGuard::init_multithreaded()?;
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }.ok()?;
+        let session_mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+        let sessions: IAudioSessionEnumerator = unsafe { session_mgr.GetSessionEnumerator() }.ok()?;
+        let count = unsafe { sessions.GetCount() }.ok()?;
+
+        let mut found_apple_session = false;
+        for i in 0..count {
+            let Ok(ctrl) = (unsafe { sessions.GetSession(i) }) else {
+                continue;
+            };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(id_pwstr) = (unsafe { ctrl2.GetSessionIdentifier() }) else {
+                continue;
+            };
+            let id = unsafe { id_pwstr.to_string() }.unwrap_or_default();
+            unsafe { CoTaskMemFree(Some(id_pwstr.0.cast())) };
+
+            let lower = id.to_ascii_lowercase();
+            if !(lower.contains("applemusic")
+                || lower.contains("amplibraryagent")
+                || lower.contains("apple.music"))
+            {
+                continue;
+            }
+
+            found_apple_session = true;
+            if unsafe { ctrl2.GetState() }.ok() != Some(AudioSessionStateActive) {
+                continue;
+            }
+            if let Ok(meter) = ctrl2.cast::<IAudioMeterInformation>() {
+                if unsafe { meter.GetPeakValue() }.unwrap_or(0.0) > 0.0005 {
+                    return Some(true);
+                }
+            }
+        }
+
+        if found_apple_session {
+            Some(false)
+        } else {
+            None
+        }
+    }
 
     struct ArtworkCacheEntry {
         title: String,
@@ -475,8 +608,8 @@ mod imp {
     const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
     const MAX_THUMBNAIL_BYTES: u64 = 1024 * 1024;
 
-    pub async fn query_media(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
-        tokio::task::spawn_blocking(move || query_media_sync(apple_music_only))
+    pub async fn query_media() -> Result<Option<PlaybackState>, String> {
+        tokio::task::spawn_blocking(query_media_sync)
             .await
             .map_err(|e| format!("Windows GSMTC task failed: {e}"))?
     }
@@ -509,48 +642,27 @@ mod imp {
         }
     }
 
-    fn query_media_sync(apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    fn query_media_sync() -> Result<Option<PlaybackState>, String> {
         let manager = get_or_init_manager(false)?;
-        match query_with_manager(&manager, apple_music_only) {
+        match query_with_manager(&manager) {
             Ok(res) => Ok(res),
             Err(_) => {
                 // Cached COM proxy may have disconnected; re-acquire once and retry.
                 invalidate_manager();
                 let fresh = get_or_init_manager(true)?;
-                query_with_manager(&fresh, apple_music_only)
+                query_with_manager(&fresh)
             }
         }
     }
 
     fn query_with_manager(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
-        apple_music_only: bool,
     ) -> Result<Option<PlaybackState>, String> {
-        let selected = if apple_music_only {
-            find_apple_music_session(manager)?
-        } else {
-            let current = manager.GetCurrentSession().ok();
-            let current_status = current
-                .as_ref()
-                .and_then(|s| s.GetPlaybackInfo().ok())
-                .and_then(|p| p.PlaybackStatus().ok());
-            let current_playing =
-                current_status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-
-            if current_playing {
-                current.map(|s| (s, None, current_status))
-            } else {
-                // Prefer any actively Playing session (e.g. Spotify/Apple Music) over a paused browser tab.
-                find_any_active_session(manager, true)?
-                    .or_else(|| current.map(|s| (s, None, current_status)))
-            }
-        };
-
-        let Some((session, known_app_id, known_status)) = selected else {
+        let Some((session, known_status)) = find_apple_music_session(manager)? else {
             return Ok(None);
         };
 
-        read_session_state(&session, known_app_id, known_status)
+        read_session_state(&session, known_status)
     }
 
     fn find_apple_music_session(
@@ -558,7 +670,6 @@ mod imp {
     ) -> Result<
         Option<(
             GlobalSystemMediaTransportControlsSession,
-            Option<String>,
             Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>,
         )>,
         String,
@@ -585,67 +696,18 @@ mod imp {
                 .and_then(|p| p.PlaybackStatus())
                 .ok();
             if status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                return Ok(Some((session, Some(app_id), status)));
+                return Ok(Some((session, status)));
             }
             if fallback.is_none() {
-                fallback = Some((session, Some(app_id), status));
+                fallback = Some((session, status));
             }
         }
 
         Ok(fallback)
     }
 
-    fn find_any_active_session(
-        manager: &GlobalSystemMediaTransportControlsSessionManager,
-        playing_only: bool,
-    ) -> Result<
-        Option<(
-            GlobalSystemMediaTransportControlsSession,
-            Option<String>,
-            Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>,
-        )>,
-        String,
-    > {
-        let sessions = manager
-            .GetSessions()
-            .map_err(|e| format!("Failed to enumerate GSMTC sessions: {e}"))?;
-        let count = sessions.Size().unwrap_or(0);
-        let mut fallback_playing = None;
-
-        for i in 0..count {
-            let Ok(session) = sessions.GetAt(i) else {
-                continue;
-            };
-            let status = session
-                .GetPlaybackInfo()
-                .and_then(|p| p.PlaybackStatus())
-                .ok();
-            if status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                let app_id = session
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or_default();
-                let lower = app_id.to_ascii_lowercase();
-                if lower.contains("spotify")
-                    || is_apple_music_app_id(&lower)
-                    || lower.contains("tidal")
-                {
-                    return Ok(Some((session, Some(app_id), status)));
-                }
-                if fallback_playing.is_none() {
-                    fallback_playing = Some((session, Some(app_id), status));
-                }
-            }
-        }
-        if fallback_playing.is_some() || playing_only {
-            return Ok(fallback_playing);
-        }
-        Ok(sessions.GetAt(0).ok().map(|s| (s, None, None)))
-    }
-
     fn read_session_state(
         session: &GlobalSystemMediaTransportControlsSession,
-        known_app_id: Option<String>,
         known_status: Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>,
     ) -> Result<Option<PlaybackState>, String> {
         let status = match known_status {
@@ -703,33 +765,9 @@ mod imp {
             return Ok(None);
         }
 
-        let app_id = match known_app_id {
-            Some(id) => id,
-            None => session
-                .SourceAppUserModelId()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default(),
-        };
-        let is_apple_music = is_apple_music_app_id(&app_id);
-
-        let (source, source_app, status_message) = if is_apple_music {
-            (
-                PlaybackSource::AppleMusic,
-                Some("Apple Music".to_string()),
-                Some("Live via Apple Music (Windows Media Session)".to_string()),
-            )
-        } else {
-            let friendly_app = friendly_app_name(&app_id);
-            let msg = match &friendly_app {
-                Some(name) => format!("Live via {name} (Windows Media Session)"),
-                None => "Live via Windows Media Session".to_string(),
-            };
-            (PlaybackSource::SystemMedia, friendly_app, Some(msg))
-        };
-
+        let (artist, album) = normalize_apple_music_metadata(&artist, album);
         let track_id = format!(
-            "{}:{}:{}",
-            if is_apple_music { "apple-music" } else { "gsmtc" },
+            "apple-music:{}:{}",
             title.to_ascii_lowercase(),
             artist.to_ascii_lowercase()
         );
@@ -747,7 +785,7 @@ mod imp {
         );
 
         Ok(Some(PlaybackState {
-            source,
+            source: PlaybackSource::AppleMusic,
             is_playing,
             playback_status,
             track_id,
@@ -760,8 +798,8 @@ mod imp {
             artwork_url: None,
             artwork_base64,
             timestamp_unix_ms: unix_timestamp_ms(),
-            source_app,
-            status_message,
+            source_app: Some("Apple Music".to_string()),
+            status_message: Some("Live via Apple Music (Windows Media Session)".to_string()),
             sync_seq,
             timeline_authoritative,
         }))
@@ -804,6 +842,21 @@ mod imp {
             None
         });
 
+        let needs_wasapi_probe = raw_status == PlaybackPlayState::Playing
+            && (raw_pos_ms <= 500
+                || TIMELINE_TRACKER
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| match g.as_ref() {
+                        None => true,
+                        Some(p) => p.track_id != track_id || p.awaiting_audio_start,
+                    }));
+        let wasapi_audio_active = if needs_wasapi_probe {
+            query_apple_music_wasapi_active()
+        } else {
+            None
+        };
+
         let (pos_ms, resolved_status, authoritative, sync_seq) =
             if let Ok(mut guard) = TIMELINE_TRACKER.lock() {
                 let (p, st, auth) = resolve_timeline_position(
@@ -815,6 +868,7 @@ mod imp {
                     winrt_delta_ms,
                     last_updated_100ns,
                     Instant::now(),
+                    wasapi_audio_active,
                 );
                 // Stamp sync_seq atomically under TIMELINE_TRACKER.lock() so concurrent watcher/poll calls
                 // never invert sequence order relative to timeline updates.
@@ -828,9 +882,8 @@ mod imp {
         (end_ms, pos_ms, resolved_status, authoritative, sync_seq)
     }
 
-    pub fn spawn_media_watcher<F, Q>(should_query_apple_music_only: Q, on_update: F)
+    pub fn spawn_media_watcher<F>(on_update: F)
     where
-        Q: Fn() -> Option<bool> + Send + Sync + 'static,
         F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
     {
         let _ = std::thread::Builder::new()
@@ -888,11 +941,6 @@ mod imp {
                 };
 
                 loop {
-                    let Some(apple_only) = should_query_apple_music_only() else {
-                        std::thread::sleep(Duration::from_millis(500));
-                        continue;
-                    };
-
                     if manager_opt.is_none() {
                         if let Ok(mgr) = get_or_init_manager(true) {
                             let tx_cs = tx.clone();
@@ -921,28 +969,10 @@ mod imp {
                     }
 
                     if let Some(mgr) = manager_opt.as_ref() {
-                        let selected = if apple_only {
-                            find_apple_music_session(mgr).ok().flatten()
-                        } else {
-                            let current = mgr.GetCurrentSession().ok();
-                            let current_status = current
-                                .as_ref()
-                                .and_then(|s| s.GetPlaybackInfo().ok())
-                                .and_then(|p| p.PlaybackStatus().ok());
-                            if current_status
-                                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                            {
-                                current.map(|s| (s, None, current_status))
-                            } else {
-                                find_any_active_session(mgr, true)
-                                    .ok()
-                                    .flatten()
-                                    .or_else(|| current.map(|s| (s, None, current_status)))
-                            }
-                        };
+                        let selected = find_apple_music_session(mgr).ok().flatten();
 
                         match selected {
-                            Some((session, known_app_id, known_status)) => {
+                            Some((session, known_status)) => {
                                 let needs_reattach = attached_session
                                     .as_ref()
                                     .is_none_or(|(prev_s, _, _, _)| prev_s != &session);
@@ -955,7 +985,7 @@ mod imp {
                                     attached_session = attach_session_handlers(&session, &tx);
                                 }
 
-                                match read_session_state(&session, known_app_id, known_status) {
+                                match read_session_state(&session, known_status) {
                                     Ok(state) => on_update(state),
                                     Err(_) => {
                                         invalidate_manager();
@@ -976,16 +1006,23 @@ mod imp {
                     }
 
                     // Wake immediately (<1ms) on any WinRT session/timeline/playback event,
-                    // confirm pending backward restarts or initial audio start in 80ms, or run a 450ms safety check.
-                    let has_fast_wake = TIMELINE_TRACKER
+                    // poll at 50ms while waiting on WASAPI hardware audio start, 80ms for pending backward restarts,
+                    // or run a 450ms safety check.
+                    let wait_ms = TIMELINE_TRACKER
                         .lock()
                         .ok()
-                        .is_some_and(|g| {
-                            g.as_ref().is_some_and(|t| {
-                                t.pending_backward.is_some() || t.awaiting_audio_start
+                        .and_then(|g| {
+                            g.as_ref().map(|t| {
+                                if t.awaiting_audio_start {
+                                    50
+                                } else if t.pending_backward.is_some() {
+                                    80
+                                } else {
+                                    450
+                                }
                             })
-                        });
-                    let wait_ms = if has_fast_wake { 80 } else { 450 };
+                        })
+                        .unwrap_or(450);
                     let _ = rx.recv_timeout(Duration::from_millis(wait_ms));
                     while rx.try_recv().is_ok() {}
                 }
@@ -1102,83 +1139,36 @@ mod imp {
         let encoded = BASE64_STANDARD.encode(&buf);
         Some(format!("data:{mime};base64,{encoded}"))
     }
-
-    fn friendly_app_name(app_id: &str) -> Option<String> {
-        let trimmed = app_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("spotify") {
-            return Some("Spotify".to_string());
-        }
-        if is_apple_music_app_id(&lower) {
-            return Some("Apple Music".to_string());
-        }
-        if lower.contains("msedge") {
-            return Some("Microsoft Edge".to_string());
-        }
-        if lower.contains("chrome") {
-            return Some("Google Chrome".to_string());
-        }
-        if lower.contains("firefox") {
-            return Some("Firefox".to_string());
-        }
-        if lower.contains("tidal") {
-            return Some("TIDAL".to_string());
-        }
-        if lower.contains("foobar") {
-            return Some("foobar2000".to_string());
-        }
-        if lower.contains("vlc") {
-            return Some("VLC".to_string());
-        }
-        let short = trimmed
-            .split(['!', '\\', '/'])
-            .next_back()
-            .unwrap_or(trimmed)
-            .trim_end_matches(".exe");
-        if short.is_empty() {
-            None
-        } else {
-            Some(short.to_string())
-        }
-    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
     use crate::models::PlaybackState;
 
-    pub async fn query_media(_apple_music_only: bool) -> Result<Option<PlaybackState>, String> {
+    #[allow(dead_code)]
+    pub async fn query_media() -> Result<Option<PlaybackState>, String> {
         Ok(None)
     }
 
-    pub fn spawn_media_watcher<F, Q>(_should_query_apple_music_only: Q, _on_update: F)
+    #[allow(dead_code)]
+    pub fn spawn_media_watcher<F>(_on_update: F)
     where
-        Q: Fn() -> Option<bool> + Send + Sync + 'static,
         F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
     {
     }
 }
 
-/// Queries the active Windows GSMTC media session (tagging Apple Music sessions as `PlaybackSource::AppleMusic`).
-pub async fn get_active_media() -> Result<Option<PlaybackState>, String> {
-    imp::query_media(false).await
-}
-
 /// Queries specifically for an Apple Music Windows GSMTC session.
 pub async fn get_apple_music_media() -> Result<Option<PlaybackState>, String> {
-    imp::query_media(true).await
+    imp::query_media().await
 }
 
-/// Starts the background WinRT GSMTC event watcher on Windows for instant push sync even when minimized.
-pub fn spawn_media_watcher<F, Q>(should_query_apple_music_only: Q, on_update: F)
+/// Starts the background WinRT GSMTC event watcher on Windows for Apple Music instant push sync.
+pub fn spawn_media_watcher<F>(on_update: F)
 where
-    Q: Fn() -> Option<bool> + Send + Sync + 'static,
     F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
 {
-    imp::spawn_media_watcher(should_query_apple_music_only, on_update);
+    imp::spawn_media_watcher(on_update);
 }
 
 #[cfg(test)]
@@ -1196,6 +1186,28 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_apple_music_em_dash_and_en_dash_metadata() {
+        let (artist, album) = normalize_apple_music_metadata(
+            "Rich Gang \u{2014} Take Kare (feat. Young Thug & Lil Wayne) - Single",
+            None,
+        );
+        assert_eq!(artist, "Rich Gang");
+        assert_eq!(
+            album.as_deref(),
+            Some("Take Kare (feat. Young Thug & Lil Wayne) - Single")
+        );
+
+        let (artist2, album2) =
+            normalize_apple_music_metadata("Frank Ocean \u{2013} Blonde", Some("Blonde".to_string()));
+        assert_eq!(artist2, "Frank Ocean");
+        assert_eq!(album2.as_deref(), Some("Blonde"));
+
+        let (artist3, album3) = normalize_apple_music_metadata("Daft Punk", None);
+        assert_eq!(artist3, "Daft Punk");
+        assert!(album3.is_none());
+    }
+
+    #[test]
     fn startup_heartbeat_does_not_reset_first_second_back_to_zero() {
         let t0 = Instant::now();
         let mut tracker: Option<TimelineTracker> = None;
@@ -1210,6 +1222,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0,
+            None,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1226,6 +1239,7 @@ mod tests {
             Some(0),
             Some(2000),
             t_start,
+            None,
         );
         assert_eq!(p_start, 300);
         assert_eq!(st_start, PlaybackPlayState::Playing);
@@ -1241,6 +1255,7 @@ mod tests {
             Some(0),
             Some(10_001_000),
             t_start + Duration::from_millis(1000),
+            None,
         );
         assert_eq!(st1, PlaybackPlayState::Playing);
         assert_eq!(p1, 1300);
@@ -1260,6 +1275,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0,
+            None,
         );
         assert_eq!(p0, 90_000);
 
@@ -1273,6 +1289,7 @@ mod tests {
             Some(0),
             Some(2000),
             t0 + Duration::from_millis(220),
+            None,
         );
         assert_eq!(p1, 90_220);
 
@@ -1286,6 +1303,7 @@ mod tests {
             Some(0),
             Some(3000),
             t0 + Duration::from_millis(440),
+            None,
         );
         assert_eq!(p2_recover, 90_440);
 
@@ -1299,6 +1317,7 @@ mod tests {
             Some(0),
             Some(4000),
             t0 + Duration::from_millis(600),
+            None,
         );
         assert_eq!(p_scrub, 40_000);
         assert!(scrub_auth);
@@ -1313,6 +1332,7 @@ mod tests {
             Some(0),
             Some(5000),
             t0 + Duration::from_millis(800),
+            None,
         );
         assert_eq!(p_glitch1, 40_200);
 
@@ -1325,6 +1345,7 @@ mod tests {
             Some(0),
             Some(6000),
             t0 + Duration::from_millis(1020),
+            None,
         );
         assert_eq!(p_confirmed, 0);
         assert_eq!(st_confirmed, PlaybackPlayState::Buffering);
@@ -1340,6 +1361,7 @@ mod tests {
             Some(20),
             Some(7000),
             t0 + Duration::from_millis(1340),
+            None,
         );
         assert_eq!(p_started, 340);
         assert_eq!(st_started, PlaybackPlayState::Playing);
@@ -1360,6 +1382,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0,
+            None,
         );
         assert_eq!(p0, 35_000);
 
@@ -1374,6 +1397,7 @@ mod tests {
             Some(0),
             Some(2000),
             t0 + Duration::from_millis(800),
+            None,
         );
         assert_eq!(st1, PlaybackPlayState::Buffering);
         assert_eq!(p1, 35_000);
@@ -1388,6 +1412,7 @@ mod tests {
             Some(0),
             Some(3000),
             t0 + Duration::from_millis(900),
+            None,
         );
         assert_eq!(st2, PlaybackPlayState::Playing);
         assert_eq!(p2, 35_000);
@@ -1402,6 +1427,7 @@ mod tests {
             Some(0),
             Some(4000),
             t0 + Duration::from_millis(1200),
+            None,
         );
         assert_eq!(p3, 35_000);
 
@@ -1414,6 +1440,7 @@ mod tests {
             Some(0),
             Some(5000),
             t0 + Duration::from_millis(1500),
+            None,
         );
         assert_eq!(p4, 35_600);
     }
@@ -1433,6 +1460,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0,
+            None,
         );
         assert_eq!(p0, 42_000);
 
@@ -1446,6 +1474,7 @@ mod tests {
             Some(500),
             Some(1000),
             t0 + Duration::from_millis(500),
+            None,
         );
         assert_eq!(st1, PlaybackPlayState::Paused);
         assert_eq!(p1, 42_500);
@@ -1462,6 +1491,7 @@ mod tests {
             Some(20_500),
             Some(1000),
             t0 + Duration::from_millis(20_500),
+            None,
         );
         assert_eq!(st2, PlaybackPlayState::Playing);
         assert_eq!(p2, 42_500);
@@ -1481,6 +1511,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0,
+            None,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1496,6 +1527,7 @@ mod tests {
             Some(0),
             Some(1500),
             t_start,
+            None,
         );
         assert_eq!(p_start, 300);
         assert_eq!(st_start, PlaybackPlayState::Playing);
@@ -1511,6 +1543,7 @@ mod tests {
             Some(0),
             Some(2000),
             t_start + Duration::from_millis(1_000),
+            None,
         );
         assert_eq!(p1, 1_300);
         assert!(!auth1);
@@ -1524,6 +1557,7 @@ mod tests {
             Some(0),
             Some(3000),
             t_start + Duration::from_millis(2_000),
+            None,
         );
         assert_eq!(p2, 2_300);
         assert!(!auth2);
@@ -1543,6 +1577,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0,
+            None,
         );
         assert_eq!(p0, 42_000);
 
@@ -1555,6 +1590,7 @@ mod tests {
             Some(0),
             Some(1000),
             t0 + Duration::from_millis(500),
+            None,
         );
         assert!(p1 >= 42_500, "Must advance monotonically past {p0}, got {p1}");
 
@@ -1569,6 +1605,7 @@ mod tests {
                 Some(0),
                 Some(1000),
                 t0 + Duration::from_millis(step * 250),
+                None,
             );
             assert!(
                 pn >= prev_pos,
@@ -1593,6 +1630,7 @@ mod tests {
             Some(0),
             Some(10_000),
             t0,
+            None,
         );
         assert_eq!(p_prev, 180_000);
 
@@ -1607,6 +1645,7 @@ mod tests {
             Some(4_000),
             Some(10_000),
             t1,
+            None,
         );
         assert_eq!(p0, 0, "Must ignore stale 4000ms delta on track transition");
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1622,6 +1661,7 @@ mod tests {
             Some(4_220),
             Some(10_000),
             t1 + Duration::from_millis(220),
+            None,
         );
         assert_eq!(p1, 0, "Zero-motion guard keeps clock at 0ms while raw_pos_ms <= 250");
         assert_eq!(st1, PlaybackPlayState::Buffering);
@@ -1637,6 +1677,7 @@ mod tests {
             Some(30),
             Some(20_000),
             t1 + Duration::from_millis(1600),
+            None,
         );
         assert_eq!(p2, 330);
         assert_eq!(st2, PlaybackPlayState::Playing);
@@ -1658,6 +1699,7 @@ mod tests {
             Some(0),
             Some(1_000),
             t0,
+            None,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1673,6 +1715,7 @@ mod tests {
             Some(0),
             Some(1_500),
             t_start,
+            None,
         );
         assert_eq!(p_start, 300);
         assert_eq!(st_start, PlaybackPlayState::Playing);
@@ -1688,6 +1731,7 @@ mod tests {
             Some(0),
             Some(1_500),
             t_start + Duration::from_millis(2_500),
+            None,
         );
         assert_eq!(p1, 2_800);
 
@@ -1701,6 +1745,7 @@ mod tests {
             Some(30),
             Some(2_000),
             t_start + Duration::from_millis(3_000),
+            None,
         );
         assert_eq!(p2, 430);
         assert!(auth2);
@@ -1720,6 +1765,7 @@ mod tests {
             Some(0),
             Some(1_000),
             t0,
+            None,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1734,6 +1780,7 @@ mod tests {
             Some(0),
             Some(1_500),
             t_start,
+            None,
         );
         assert_eq!(p_start, 300);
         assert_eq!(st_start, PlaybackPlayState::Playing);
@@ -1748,6 +1795,7 @@ mod tests {
             Some(0),
             Some(2_000),
             t_start + Duration::from_millis(5_700),
+            None,
         );
         assert_eq!(p1, 6_000);
 
@@ -1761,6 +1809,7 @@ mod tests {
             Some(0),
             Some(3_000),
             t_start + Duration::from_millis(6_500),
+            None,
         );
         assert_eq!(p2, 6_800);
         assert!(!auth2);
@@ -1780,6 +1829,7 @@ mod tests {
             Some(0),
             Some(1_000),
             t0,
+            None,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1794,6 +1844,7 @@ mod tests {
             Some(0),
             Some(1_500),
             t_start,
+            None,
         );
         assert_eq!(p_start, 300);
         assert_eq!(st_start, PlaybackPlayState::Playing);
@@ -1808,6 +1859,7 @@ mod tests {
             Some(0),
             Some(2_000),
             t_start + Duration::from_millis(400),
+            None,
         );
         assert_eq!(p1, 700);
         assert!(!auth1);
@@ -1822,6 +1874,7 @@ mod tests {
             Some(0),
             Some(3_000),
             t_start + Duration::from_millis(1_700),
+            None,
         );
         assert_eq!(p2, 2_000);
         assert!(!auth2);
@@ -1842,6 +1895,7 @@ mod tests {
             Some(0),
             Some(1_000),
             t0,
+            None,
         );
         assert_eq!(p0, 60_000);
 
@@ -1855,6 +1909,7 @@ mod tests {
             Some(0),
             Some(2_000),
             t_past,
+            None,
         );
         assert_eq!(p_steady, 66_000);
 
@@ -1869,6 +1924,7 @@ mod tests {
             Some(0),
             Some(3_000),
             t_r1,
+            None,
         );
         assert_eq!(p_r1, 66_200);
         assert!(!auth_r1);
@@ -1884,6 +1940,7 @@ mod tests {
             Some(220),
             Some(3_000),
             t_r2,
+            None,
         );
         assert_eq!(p_r2, 0);
         assert_eq!(st_r2, PlaybackPlayState::Buffering);
@@ -1900,6 +1957,7 @@ mod tests {
             Some(20),
             Some(3_500),
             t_r3,
+            None,
         );
         assert_eq!(p_r3, 320);
         assert_eq!(st_r3, PlaybackPlayState::Playing);
@@ -1915,6 +1973,7 @@ mod tests {
             Some(20),
             Some(4_000),
             t_r3 + Duration::from_millis(1_000),
+            None,
         );
         assert_eq!(p_r4, 1_520);
         assert_eq!(st_r4, PlaybackPlayState::Playing);
@@ -1935,6 +1994,7 @@ mod tests {
             Some(0),
             Some(10_000),
             t0,
+            None,
         );
         assert_eq!(p_prev, 180_000);
 
@@ -1949,6 +2009,7 @@ mod tests {
             Some(220),
             Some(10_000),
             t1,
+            None,
         );
         assert_eq!(p0, 0, "Must reset Track A leftover position to 0ms");
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -1965,6 +2026,7 @@ mod tests {
             Some(440),
             Some(10_000),
             t2,
+            None,
         );
         assert_eq!(p1, 0, "Zero-motion guard holds Track A carryover at 0ms / Buffering");
         assert_eq!(st1, PlaybackPlayState::Buffering);
@@ -1981,6 +2043,7 @@ mod tests {
             Some(20),
             Some(20_000),
             t3,
+            None,
         );
         assert_eq!(p2, 0);
         assert_eq!(st2, PlaybackPlayState::Buffering);
@@ -1996,6 +2059,7 @@ mod tests {
             Some(20),
             Some(30_000),
             t3 + Duration::from_millis(320),
+            None,
         );
         assert_eq!(p3, 340);
         assert_eq!(st3, PlaybackPlayState::Playing);
@@ -2016,6 +2080,7 @@ mod tests {
             Some(0),
             Some(10_000),
             t0,
+            None,
         );
         assert_eq!(p_prev, 180_000);
 
@@ -2029,6 +2094,7 @@ mod tests {
             Some(600),
             Some(20_000),
             t0 + Duration::from_millis(1_000),
+            None,
         );
         assert_eq!(p_next, 900);
         assert_eq!(st_next, PlaybackPlayState::Playing);
@@ -2050,6 +2116,7 @@ mod tests {
             Some(0),
             Some(10_000),
             t0,
+            None,
         );
         assert_eq!(p_prev, 195_000);
 
@@ -2064,6 +2131,7 @@ mod tests {
             Some(0),
             Some(20_000),
             t_switch,
+            None,
         );
         assert_eq!(p0, 0);
         assert_eq!(st0, PlaybackPlayState::Buffering);
@@ -2081,6 +2149,7 @@ mod tests {
                 Some(sec * 1_000),
                 Some(20_000),
                 t_switch + Duration::from_secs(sec),
+                None,
             );
             assert_eq!(p_stall, 0, "Stalled second {sec} must hold at 0ms");
             assert_eq!(st_stall, PlaybackPlayState::Buffering);
@@ -2098,6 +2167,7 @@ mod tests {
             Some(30),
             Some(30_000),
             t_audio_start,
+            None,
         );
         assert_eq!(p_live, 350);
         assert_eq!(st_live, PlaybackPlayState::Playing);
@@ -2113,6 +2183,7 @@ mod tests {
             Some(0),
             Some(31_000),
             t_audio_start + Duration::from_millis(1_000),
+            None,
         );
         assert_eq!(st_follow, PlaybackPlayState::Playing);
         assert_eq!(p_follow, 1_350);
@@ -2133,6 +2204,7 @@ mod tests {
             Some(0),
             Some(1_000),
             t0,
+            None,
         );
         let t_past = t0 + Duration::from_millis(6_000);
         resolve_timeline_position(
@@ -2144,6 +2216,7 @@ mod tests {
             Some(0),
             Some(2_000),
             t_past,
+            None,
         );
 
         // Player stalls for 2.4s while raw_pos_ms remains quantized at 26_000, then emits fresh LastUpdatedTime.
@@ -2157,6 +2230,7 @@ mod tests {
             Some(0),
             Some(3_000),
             t_s1,
+            None,
         );
         assert_eq!(p_s1, 28_400);
         assert!(!auth_s1);
@@ -2172,8 +2246,148 @@ mod tests {
             Some(0),
             Some(4_000),
             t_s2,
+            None,
         );
         assert_eq!(p_s2, 26_150);
+        assert!(auth_s2);
+    }
+
+    #[test]
+    fn wasapi_audio_gate_unlocks_immediately_at_zero_when_active_and_holds_when_silent() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        // Scenario 1: Track starts at raw_pos_ms = 0ms while speakers ALREADY output audio (Some(true))
+        // -> skips awaiting_audio_start and unlocks Playing immediately at 0ms + valid delta!
+        let (p_imm, st_imm, auth_imm) = resolve_timeline_position(
+            &mut tracker,
+            "track-instant",
+            PlaybackPlayState::Playing,
+            0,
+            210_000,
+            Some(40),
+            Some(10_000),
+            t0,
+            Some(true),
+        );
+        assert_eq!(p_imm, 40);
+        assert_eq!(st_imm, PlaybackPlayState::Playing);
+        assert!(auth_imm);
+
+        // Scenario 2: New track starts over dead Wi-Fi with silent WASAPI (Some(false))
+        // -> enters Buffering at 0ms and stays held across silent polls...
+        let t1 = t0 + Duration::from_millis(500);
+        let (p_buf, st_buf, auth_buf) = resolve_timeline_position(
+            &mut tracker,
+            "track-silent",
+            PlaybackPlayState::Playing,
+            0,
+            210_000,
+            Some(0),
+            Some(20_000),
+            t1,
+            Some(false),
+        );
+        assert_eq!(p_buf, 0);
+        assert_eq!(st_buf, PlaybackPlayState::Buffering);
+        assert!(auth_buf);
+
+        let (p_hold, st_hold, auth_hold) = resolve_timeline_position(
+            &mut tracker,
+            "track-silent",
+            PlaybackPlayState::Playing,
+            0,
+            210_000,
+            Some(1_500),
+            Some(20_000),
+            t1 + Duration::from_millis(1_500),
+            Some(false),
+        );
+        assert_eq!(p_hold, 0);
+        assert_eq!(st_hold, PlaybackPlayState::Buffering);
+        assert!(!auth_hold);
+
+        // ...then speaker peak jumps (Some(true)) even while raw_pos_ms is still 0ms -> unlocks immediately!
+        let t_peak = t1 + Duration::from_millis(1_550);
+        let (p_unlock, st_unlock, auth_unlock) = resolve_timeline_position(
+            &mut tracker,
+            "track-silent",
+            PlaybackPlayState::Playing,
+            0,
+            210_000,
+            Some(25),
+            Some(30_000),
+            t_peak,
+            Some(true),
+        );
+        assert_eq!(p_unlock, 25);
+        assert_eq!(st_unlock, PlaybackPlayState::Playing);
+        assert!(auth_unlock);
+    }
+
+    #[test]
+    fn steady_state_buffer_stall_at_same_raw_pos_and_unchanged_poll2_ts_recovers() {
+        let t0 = Instant::now();
+        let mut tracker: Option<TimelineTracker> = None;
+
+        // Track playing smoothly past 5s startup window.
+        resolve_timeline_position(
+            &mut tracker,
+            "track-stall-ts",
+            PlaybackPlayState::Playing,
+            39_000,
+            240_000,
+            Some(0),
+            Some(1_000),
+            t0,
+            None,
+        );
+        let t_past = t0 + Duration::from_millis(6_000);
+        resolve_timeline_position(
+            &mut tracker,
+            "track-stall-ts",
+            PlaybackPlayState::Playing,
+            45_000,
+            240_000,
+            Some(0),
+            Some(2_000),
+            t_past,
+            None,
+        );
+
+        // 5s later (prev_est = 50_000), WinRT emits new LastUpdatedTime (3_000) still at raw_pos_ms = 45_000.
+        let t_s1 = t_past + Duration::from_millis(5_000);
+        let (p_s1, st_s1, auth_s1) = resolve_timeline_position(
+            &mut tracker,
+            "track-stall-ts",
+            PlaybackPlayState::Playing,
+            45_000,
+            240_000,
+            Some(0),
+            Some(3_000),
+            t_s1,
+            None,
+        );
+        assert_eq!(p_s1, 50_000);
+        assert_eq!(st_s1, PlaybackPlayState::Playing);
+        assert!(!auth_s1);
+
+        // 80ms later on Poll 2: exact same timestamp (3_000, winrt_timestamp_changed == false) & raw_pos_ms = 45_000!
+        // PendingBackwardSeek must stay active and snap cleanly to ~45_080ms.
+        let t_s2 = t_s1 + Duration::from_millis(80);
+        let (p_s2, st_s2, auth_s2) = resolve_timeline_position(
+            &mut tracker,
+            "track-stall-ts",
+            PlaybackPlayState::Playing,
+            45_000,
+            240_000,
+            Some(80),
+            Some(3_000),
+            t_s2,
+            None,
+        );
+        assert_eq!(p_s2, 45_080);
+        assert_eq!(st_s2, PlaybackPlayState::Playing);
         assert!(auth_s2);
     }
 }

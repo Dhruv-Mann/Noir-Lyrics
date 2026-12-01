@@ -50,7 +50,6 @@ export function App() {
     settings,
     resolvedTheme,
     palette,
-    spotifyStatus,
     capabilities,
     settingsOpen,
     setSettingsOpen,
@@ -70,9 +69,6 @@ export function App() {
     toggleAlwaysOnTop,
     toggleFullscreen,
     toggleCompactMode,
-    changePreferSource,
-    connectSpotify,
-    disconnectSpotifyAuth,
     retryLyrics,
     selectLyricsCandidate,
     wakeChrome,
@@ -148,7 +144,7 @@ export function App() {
           </div>
 
           <h1 className="font-display text-3xl font-semibold tracking-tight sm:text-5xl">
-            {playback.title || "Waiting for Music"}
+            {playback.title || "Waiting for Apple Music"}
           </h1>
           <p
             className={`mt-3 max-w-md text-sm leading-relaxed ${
@@ -156,7 +152,7 @@ export function App() {
             }`}
           >
             {playback.statusMessage ||
-              "Play a song in Apple Music, Spotify, or any desktop player to visualize lyrics."}
+              "Play a song in Apple Music to visualize lyrics."}
           </p>
 
           <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -170,7 +166,7 @@ export function App() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Source Settings
+              Settings
             </button>
           </div>
         </div>
@@ -321,8 +317,12 @@ export function App() {
             onClick={retryLyrics}
             className="flex items-center gap-1.5 rounded-full border border-current/15 px-4 py-2 text-xs font-medium opacity-80 transition hover:opacity-100"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Retry Multi-Source
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                lyricsLoading && !effectiveReducedMotion ? "animate-spin" : ""
+              }`}
+            />
+            {lyricsLoading ? "Reconnecting…" : "Retry Multi-Source"}
           </button>
         </div>
       </div>
@@ -419,14 +419,10 @@ export function App() {
         settings={settings}
         resolvedTheme={resolvedTheme}
         playback={playback}
-        spotifyStatus={spotifyStatus}
         capabilities={capabilities}
         osReducedMotion={osReducedMotion}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
-        onChangePreferSource={(src) => void changePreferSource(src)}
-        onConnectSpotify={connectSpotify}
-        onDisconnectSpotify={disconnectSpotifyAuth}
       />
     </div>
   );

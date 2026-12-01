@@ -1,32 +1,29 @@
 # VERSE — Architecture & IPC Contract
 
 ## Overview
-**VERSE** is a lightweight desktop visual lyrics companion built on **Tauri 2 (Rust)** + **React 19 / TypeScript / Tailwind CSS v4 / Framer Motion / Three.js (R3F v9)**.
+**VERSE** is an **Apple Music-exclusive** desktop visual lyrics companion built on **Tauri 2 (Rust)** + **React 19 / TypeScript / Tailwind CSS v4 / Framer Motion / Three.js (R3F v9)**.
 
 ## Process Split
-- **Rust (`src-tauri/src/`)**: System media detection (Windows GSMTC, macOS Music/Spotify, Linux MPRIS2), Spotify Authorization Code + PKCE OAuth & polling, multi-provider lyrics engine (LyricsPlus, Karalyr, LRCLIB, NetEase), LRC + enhanced word-level parser, SQLite local cache & settings.
-- **React (`src/`)**: Monotonic 60fps local playback clock & glitch recovery, borderless floating/fullscreen desktop chrome, and the 3D **Neural Constellation** visualizer.
+- **Rust (`src-tauri/src/`)**: Dedicated Apple Music detection (Windows GSMTC + `AMPLibraryAgent` WASAPI `IAudioMeterInformation` hardware audio gate, macOS `Music.app`, Linux Cider/Apple Music MPRIS2), `"Artist — Album"` metadata normalizer, multi-provider lyrics engine prioritizing native Apple word-sync (LyricsPlus, Karalyr, LRCLIB, NetEase), LRC + enhanced word-level parser, and per-install versioned SQLite local cache & settings.
+- **React (`src/`)**: Pure vsync 60fps local playback clock interpolator, debounced single-fetch lyrics loader, borderless floating/fullscreen desktop chrome, and the balanced-view 3D **Neural Constellation** visualizer.
 
 ## Tauri IPC Commands
 | Command | Arguments | Returns | Purpose |
 | :--- | :--- | :--- | :--- |
-| `get_playback_state` | none | `PlaybackState` | Returns active track, source (`SystemMedia`/`Spotify`/`AppleMusic`), position, artwork |
-| `set_playback_source` | `source` (`auto`/`system`/`spotify`/`apple_music`) | `PlaybackState` | Switches preferred detection source |
-| `fetch_lyrics` | `title`, `artist`, `album?`, `durationMs?` | `LyricsResult` | Reads SQLite cache or queries LRCLIB `/api/get` + `/api/search` |
+| `get_playback_state` | none | `PlaybackState` | Returns active Apple Music track, position, sample age, artwork, and `syncSeq` |
+| `fetch_lyrics` | `title`, `artist`, `album?`, `durationMs?`, `forceRefresh?` | `LyricsResult` | Reads duration-validated SQLite cache or queries LyricsPlus / Karalyr / LRCLIB / NetEase |
+| `search_lyrics` | `query`, `durationMs?` | `Vec<LyricsCandidate>` | Searches LRCLIB & NetEase candidates for manual lyric re-matching |
+| `apply_lyrics_candidate` | `trackTitle`, `trackArtist`, `candidate` | `LyricsResult` | Applies selected candidate lyrics and updates SQLite cache |
 | `get_settings` | none | `AppSettings` | Loads persisted user preferences |
 | `save_settings` | `settings: AppSettings` | `AppSettings` | Persists settings to SQLite |
-| `get_spotify_status` | none | `SpotifyStatus` | Returns PKCE config/connection state |
-| `start_spotify_auth` | `clientId: String` | `SpotifyStatus` | Starts local callback listener on `127.0.0.1:43821` & opens Spotify OAuth |
-| `disconnect_spotify` | none | `SpotifyStatus` | Clears stored Spotify tokens |
-| `get_platform_capabilities` | none | `PlatformCapabilities` | Reports OS, GSMTC availability, and data directory |
+| `get_platform_capabilities` | none | `PlatformCapabilities` | Reports OS, Apple Music support, and local app data directory |
 
-## Platform-Specific Limitations
-1. **Windows GSMTC (`GlobalSystemMediaTransportControlsSessionManager`)**:
-   - Works out of the box with Spotify Desktop, Apple Music (Windows), browsers, etc.
-   - Some players update GSMTC `Position` lazily (only on seek/pause/track change) rather than every second; VERSE interpolates smoothly locally and reconciles on state changes.
-   - Artwork thumbnails may not be provided by all media apps; VERSE falls back to a refined procedural vinyl/typography backdrop.
-2. **Spotify PKCE OAuth**:
-   - Requires the user's own Spotify Developer App **Client ID** (never a hardcoded secret) with redirect URI `http://127.0.0.1:43821/callback`.
-   - Spotify's `/v1/me/player/currently-playing` endpoint works for both Free and Premium accounts for read-only playback state, subject to Spotify app dev-mode user allowlist rules.
-3. **LRCLIB**:
-   - Community-maintained open lyrics database; obscure or brand-new tracks may only have `plainLyrics` or return `NotFound`. VERSE handles both gracefully.
+## Platform-Specific Architecture
+1. **Windows Apple Music (`GlobalSystemMediaTransportControls` + `WASAPI`):**
+   - Exclusively monitors `AppleInc.AppleMusicWin` (`is_apple_music_app_id`), ignoring browsers/other players.
+   - Splits Windows Apple Music's `"<Artist> — <Album>"` SMTC string into clean `artist` and `album` metadata.
+   - Pairs WinRT SMTC events with per-session WASAPI `IAudioMeterInformation` peak checks on `AMPLibraryAgent.exe` / `AppleMusic` so silent Wi-Fi stalls hold cleanly at `0:00` (`Buffering`) even while Apple Music is minimized (`MainWindowHandle = 0`).
+2. **macOS (`Music.app`) & Linux (`Cider` / Apple Music MPRIS2):**
+   - Queries Apple Music playback metadata and position natively via AppleScript (`osascript`) on macOS and MPRIS2 (`playerctl` / `gdbus`) on Linux.
+3. **Lyrics Engine (`LyricsPlus`, `Karalyr`, `LRCLIB`, `NetEase`):**
+   - Prioritizes native word-synced `LyricsPlus (apple)` (`rank = 110`) over secondary word-synced and line-synced sources; stores duration-validated results in per-install versioned SQLite cache.

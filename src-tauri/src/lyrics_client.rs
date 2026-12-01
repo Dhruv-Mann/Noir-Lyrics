@@ -3,6 +3,8 @@ use crate::models::{LyricLine, LyricWord, LyricsCandidate, LyricsResult, LyricsS
 use crate::storage::Storage;
 use reqwest::Client;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const VERSE_USER_AGENT: &str = "VERSE/0.1.0 (https://github.com/Dhruv-Mann/Noir-Lyrics)";
@@ -158,18 +160,21 @@ pub async fn fetch_lyrics(
     let clean_a = clean_artist_name(raw_artist);
     let clean_alb = album.map(clean_album_name).filter(|s| !s.is_empty());
 
-    // 3. Query fast word-synced & synced providers concurrently; return immediately on a native word-synced hit
-    //    and abort slower in-flight requests so track switches never stall behind dead mirrors.
+    // 3. Query fast word-synced & synced providers concurrently; only early-abort slower providers
+    //    on an Apple Music native word-synced hit (`>= 110`) matching track duration.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<LyricsResult>>(3);
+    let had_http_response = Arc::new(AtomicBool::new(false));
 
     let h1 = {
         let http = http.clone();
         let t = clean_t.clone();
         let a = clean_a.clone();
         let alb = clean_alb.clone();
+        let responded = Arc::clone(&had_http_response);
         let tx = tx.clone();
         tokio::spawn(async move {
-            let res = query_lyricsplus(&http, &t, &a, alb.as_deref(), duration_ms).await;
+            let res =
+                query_lyricsplus(&http, &t, &a, alb.as_deref(), duration_ms, &responded).await;
             let _ = tx.send(res).await;
         })
     };
@@ -177,9 +182,10 @@ pub async fn fetch_lyrics(
         let http = http.clone();
         let t = clean_t.clone();
         let a = clean_a.clone();
+        let responded = Arc::clone(&had_http_response);
         let tx = tx.clone();
         tokio::spawn(async move {
-            let res = query_karalyr(&http, &t, &a, duration_ms).await;
+            let res = query_karalyr(&http, &t, &a, duration_ms, &responded).await;
             let _ = tx.send(res).await;
         })
     };
@@ -190,9 +196,12 @@ pub async fn fetch_lyrics(
         let t = clean_t.clone();
         let a = clean_a.clone();
         let alb = clean_alb.clone();
+        let responded = Arc::clone(&had_http_response);
         let tx = tx.clone();
         tokio::spawn(async move {
-            let res = query_lrclib(&http, &rt, &ra, &t, &a, alb.as_deref(), duration_ms).await;
+            let res =
+                query_lrclib(&http, &rt, &ra, &t, &a, alb.as_deref(), duration_ms, &responded)
+                    .await;
             let _ = tx.send(res).await;
         })
     };
@@ -211,7 +220,7 @@ pub async fn fetch_lyrics(
             if best.as_ref().is_none_or(|(b_score, _)| rank > *b_score) {
                 best = Some((rank, cand));
             }
-            if base_score >= 100 && matches_dur {
+            if base_score >= 110 && matches_dur {
                 h1.abort();
                 h2.abort();
                 h3.abort();
@@ -226,7 +235,9 @@ pub async fn fetch_lyrics(
         .is_some_and(|(_, res)| res.status == LyricsStatus::Synced && !res.synced_lines.is_empty());
 
     if !has_synced {
-        if let Some(netease_res) = query_netease(http, &clean_t, &clean_a, duration_ms).await {
+        if let Some(netease_res) =
+            query_netease(http, &clean_t, &clean_a, duration_ms, &had_http_response).await
+        {
             let score = quality_rank(&netease_res);
             if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
                 best = Some((score, netease_res));
@@ -242,6 +253,22 @@ pub async fn fetch_lyrics(
             let _ = storage.save_cached_lyrics(&cache_key, &winner);
         }
         return winner;
+    }
+
+    if !had_http_response.load(Ordering::Relaxed) {
+        return LyricsResult {
+            status: LyricsStatus::Error,
+            source_name: "Network".to_string(),
+            track_title: raw_title.to_string(),
+            artist_name: raw_artist.to_string(),
+            synced_lines: Vec::new(),
+            plain_lines: Vec::new(),
+            message: Some(
+                "Network offline or lyrics servers unreachable — retrying automatically..."
+                    .to_string(),
+            ),
+            from_cache: false,
+        };
     }
 
     not_found_result(
@@ -264,7 +291,7 @@ pub async fn search_lyrics_candidates(
 
     let (lrclib_hits, netease_hits) = tokio::join!(
         search_lrclib_candidates(http, trimmed, duration_ms),
-        search_netease_candidates(http, trimmed, duration_ms),
+        search_netease_candidates(http, trimmed, duration_ms, None),
     );
 
     let mut out = Vec::new();
@@ -488,6 +515,15 @@ fn strip_trailing_noise_group(input: &str, open: char, close: char) -> Option<&s
 
 pub fn clean_artist_name(raw: &str) -> String {
     let mut s = raw.trim().to_string();
+    for dash_sep in [" \u{2014} ", " \u{2013} ", " \u{2014}", " \u{2013}"] {
+        if let Some(idx) = s.find(dash_sep) {
+            let prefix = s[..idx].trim();
+            if !prefix.is_empty() {
+                s = prefix.to_string();
+                break;
+            }
+        }
+    }
     if let Some(stripped) = s.strip_suffix(" - Topic") {
         s = stripped.trim().to_string();
     }
@@ -511,7 +547,11 @@ pub fn quality_rank(res: &LyricsResult) -> i32 {
     match res.status {
         LyricsStatus::Synced => {
             if lrc::has_native_word_sync(&res.synced_lines) {
-                100
+                if res.source_name.eq_ignore_ascii_case("LyricsPlus (apple)") {
+                    110
+                } else {
+                    100
+                }
             } else if res.source_name.starts_with("NetEase") {
                 68
             } else {
@@ -534,6 +574,7 @@ async fn query_lyricsplus(
     artist: &str,
     album: Option<&str>,
     duration_ms: Option<u64>,
+    had_http_response: &Arc<AtomicBool>,
 ) -> Option<LyricsResult> {
     if title.is_empty() || artist.is_empty() {
         return None;
@@ -562,6 +603,7 @@ async fn query_lyricsplus(
         let title = title.to_string();
         let artist = artist.to_string();
         let mirror_url = *mirror;
+        let responded = Arc::clone(had_http_response);
         let tx = tx.clone();
 
         handles.push(tokio::spawn(async move {
@@ -574,6 +616,7 @@ async fn query_lyricsplus(
                     .send()
                     .await
                     .ok()?;
+                responded.store(true, Ordering::Relaxed);
                 if !resp.status().is_success() {
                     return None;
                 }
@@ -790,6 +833,7 @@ async fn query_karalyr(
     title: &str,
     artist: &str,
     duration_ms: Option<u64>,
+    had_http_response: &Arc<AtomicBool>,
 ) -> Option<LyricsResult> {
     if title.is_empty() || artist.is_empty() {
         return None;
@@ -811,6 +855,7 @@ async fn query_karalyr(
         .send()
         .await
         .ok()?;
+    had_http_response.store(true, Ordering::Relaxed);
 
     if !resp.status().is_success() {
         return None;
@@ -837,6 +882,7 @@ async fn query_lrclib(
     clean_artist: &str,
     clean_album: Option<&str>,
     duration_ms: Option<u64>,
+    had_http_response: &Arc<AtomicBool>,
 ) -> Option<LyricsResult> {
     // Attempt 1: `/api/get` with cleaned metadata
     let mut get_params: Vec<(&str, String)> = vec![
@@ -860,6 +906,7 @@ async fn query_lrclib(
         .send()
         .await
     {
+        had_http_response.store(true, Ordering::Relaxed);
         if resp.status().is_success() {
             if let Ok(record) = resp.json::<LrclibRecord>().await {
                 let mapped = map_lrclib_record(record, raw_title, raw_artist, duration_ms, "LRCLIB");
@@ -879,7 +926,18 @@ async fn query_lrclib(
         if !clean_artist.is_empty() {
             search_params.push(("artist_name", clean_artist.to_string()));
         }
-        if let Some(hit) = run_lrclib_search(http, &search_params, raw_title, raw_artist, duration_ms).await {
+        if let Some(hit) = run_lrclib_search(
+            http,
+            &search_params,
+            raw_title,
+            raw_artist,
+            clean_title,
+            clean_artist,
+            duration_ms,
+            had_http_response,
+        )
+        .await
+        {
             if hit.status == LyricsStatus::Synced {
                 return Some(hit);
             }
@@ -893,7 +951,18 @@ async fn query_lrclib(
     let free_query = format!("{clean_title} {clean_artist}").trim().to_string();
     if !free_query.is_empty() && !clean_artist.is_empty() {
         let q_params = vec![("q", free_query)];
-        if let Some(hit) = run_lrclib_search(http, &q_params, raw_title, raw_artist, duration_ms).await {
+        if let Some(hit) = run_lrclib_search(
+            http,
+            &q_params,
+            raw_title,
+            raw_artist,
+            clean_title,
+            clean_artist,
+            duration_ms,
+            had_http_response,
+        )
+        .await
+        {
             if quality_rank(&hit) > best.as_ref().map_or(0, quality_rank) {
                 best = Some(hit);
             }
@@ -903,12 +972,16 @@ async fn query_lrclib(
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_lrclib_search(
     http: &Client,
     params: &[(&str, String)],
     fallback_title: &str,
     fallback_artist: &str,
+    clean_title: &str,
+    clean_artist: &str,
     duration_ms: Option<u64>,
+    had_http_response: &Arc<AtomicBool>,
 ) -> Option<LyricsResult> {
     let resp = http
         .get(LRCLIB_SEARCH_URL)
@@ -918,6 +991,7 @@ async fn run_lrclib_search(
         .send()
         .await
         .ok()?;
+    had_http_response.store(true, Ordering::Relaxed);
     if !resp.status().is_success() {
         return None;
     }
@@ -928,26 +1002,102 @@ async fn run_lrclib_search(
     }
 
     let target_secs = duration_ms.map(|d| d as f64 / 1000.0);
-    records.sort_by(|a, b| score_lrclib_record(b, target_secs).cmp(&score_lrclib_record(a, target_secs)));
-    records
-        .into_iter()
-        .next()
-        .map(|rec| map_lrclib_record(rec, fallback_title, fallback_artist, duration_ms, "LRCLIB"))
+    records.sort_by(|a, b| {
+        score_lrclib_record(b, clean_title, clean_artist, target_secs)
+            .cmp(&score_lrclib_record(a, clean_title, clean_artist, target_secs))
+    });
+
+    let mut fallback: Option<LyricsResult> = None;
+    for rec in records {
+        let mapped = map_lrclib_record(rec, fallback_title, fallback_artist, duration_ms, "LRCLIB");
+        if duration_matches_track(&mapped, duration_ms) {
+            return Some(mapped);
+        }
+        if fallback.is_none() {
+            fallback = Some(mapped);
+        }
+    }
+    fallback
 }
 
-fn score_lrclib_record(record: &LrclibRecord, target_secs: Option<f64>) -> i64 {
+fn has_native_enhanced_tags(synced_lrc: &str) -> bool {
+    let bytes = synced_lrc.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            let mut j = start;
+            let mut has_colon = false;
+            let mut has_digit = false;
+            while j < bytes.len() && bytes[j] != b'>' && j - start < 16 {
+                let b = bytes[j];
+                if b.is_ascii_digit() {
+                    has_digit = true;
+                } else if b == b':' {
+                    has_colon = true;
+                } else if b != b'.' {
+                    has_colon = false;
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' && has_digit && has_colon {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn score_lrclib_record(
+    record: &LrclibRecord,
+    clean_title: &str,
+    clean_artist: &str,
+    target_secs: Option<f64>,
+) -> i64 {
     let mut score = 0i64;
-    if record.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+    if let Some(synced) = record.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
         score += 1000;
+        if has_native_enhanced_tags(synced) {
+            score += 250;
+        }
     } else if record.plain_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         score += 300;
     } else if record.instrumental.unwrap_or(false) {
         score += 100;
     }
 
+    let target_artist = clean_artist.trim().to_ascii_lowercase();
+    if !target_artist.is_empty() {
+        if let Some(rec_artist) = record.artist_name.as_deref() {
+            let rec_lower = rec_artist.trim().to_ascii_lowercase();
+            if !rec_lower.is_empty()
+                && (rec_lower.contains(&target_artist) || target_artist.contains(&rec_lower))
+            {
+                score += 120;
+            }
+        }
+    }
+
+    let target_title = clean_title.trim().to_ascii_lowercase();
+    if !target_title.is_empty() {
+        if let Some(rec_title) = record.track_name.as_deref() {
+            let rec_lower = rec_title.trim().to_ascii_lowercase();
+            if rec_lower == target_title {
+                score += 40;
+            }
+        }
+    }
+
     if let (Some(target), Some(dur)) = (target_secs, record.duration) {
         let diff = (target - dur).abs();
-        score -= (diff * 5.0) as i64;
+        let penalty = if diff <= 15.0 {
+            diff * 6.0
+        } else {
+            90.0 + (diff - 15.0) * 25.0
+        };
+        score -= penalty as i64;
     }
     score
 }
@@ -976,7 +1126,10 @@ async fn search_lrclib_candidates(
         .unwrap_or_default();
 
     let target_secs = duration_ms.map(|d| d as f64 / 1000.0);
-    records.sort_by(|a, b| score_lrclib_record(b, target_secs).cmp(&score_lrclib_record(a, target_secs)));
+    records.sort_by(|a, b| {
+        score_lrclib_record(b, query, "", target_secs)
+            .cmp(&score_lrclib_record(a, query, "", target_secs))
+    });
 
     Ok(records
         .into_iter()
@@ -1033,13 +1186,16 @@ async fn query_netease(
     title: &str,
     artist: &str,
     duration_ms: Option<u64>,
+    had_http_response: &Arc<AtomicBool>,
 ) -> Option<LyricsResult> {
     let query = format!("{title} {artist}").trim().to_string();
     if query.is_empty() {
         return None;
     }
 
-    let candidates = search_netease_candidates(http, &query, duration_ms).await.ok()?;
+    let candidates = search_netease_candidates(http, &query, duration_ms, Some(had_http_response))
+        .await
+        .ok()?;
     for cand in candidates.into_iter().take(2) {
         let Some(song_id) = cand.netease_id else {
             continue;
@@ -1072,6 +1228,7 @@ async fn search_netease_candidates(
     http: &Client,
     query: &str,
     duration_ms: Option<u64>,
+    had_http_response: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<LyricsCandidate>, String> {
     let resp = http
         .post(NETEASE_SEARCH_URL)
@@ -1082,6 +1239,9 @@ async fn search_netease_candidates(
         .send()
         .await
         .map_err(|e| format!("NetEase search error: {e}"))?;
+    if let Some(flag) = had_http_response {
+        flag.store(true, Ordering::Relaxed);
+    }
 
     if !resp.status().is_success() {
         return Ok(Vec::new());
@@ -1304,6 +1464,11 @@ mod tests {
         );
         assert_eq!(clean_artist_name("The Weeknd, Daft Punk"), "The Weeknd");
         assert_eq!(clean_artist_name("Nora Solis - Topic"), "Nora Solis");
+        assert_eq!(
+            clean_artist_name("Rich Gang \u{2014} Take Kare (feat. Young Thug & Lil Wayne) - Single"),
+            "Rich Gang"
+        );
+        assert_eq!(clean_artist_name("Frank Ocean \u{2013} Blonde"), "Frank Ocean");
     }
 
     #[test]
@@ -1335,6 +1500,51 @@ mod tests {
         assert_eq!(res.synced_lines[0].words[0].end_ms, 1800);
         assert!(!res.synced_lines[0].words[0].is_estimated);
         assert_eq!(res.synced_lines[0].words[1].text, "night");
-        assert_eq!(quality_rank(&res), 100);
+        assert_eq!(quality_rank(&res), 110);
+
+        let mut other_word = res.clone();
+        other_word.source_name = "LyricsPlus (musixmatch)".to_string();
+        assert_eq!(quality_rank(&other_word), 100);
+    }
+
+    #[test]
+    fn score_lrclib_record_prefers_enhanced_word_sync_and_matching_artist_duration() {
+        let word_synced = LrclibRecord {
+            id: Some(1),
+            track_name: Some("Starboy".to_string()),
+            artist_name: Some("The Weeknd".to_string()),
+            album_name: None,
+            duration: Some(230.0),
+            instrumental: Some(false),
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00] <00:10.00> I'm <00:10.50> tryna".to_string()),
+        };
+        let line_synced_match = LrclibRecord {
+            id: Some(2),
+            track_name: Some("Starboy".to_string()),
+            artist_name: Some("The Weeknd".to_string()),
+            album_name: None,
+            duration: Some(230.0),
+            instrumental: Some(false),
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00] I'm tryna".to_string()),
+        };
+        let cover_wrong_duration = LrclibRecord {
+            id: Some(3),
+            track_name: Some("Starboy (Acoustic Cover)".to_string()),
+            artist_name: Some("Cover Band".to_string()),
+            album_name: None,
+            duration: Some(260.0),
+            instrumental: Some(false),
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00] I'm tryna".to_string()),
+        };
+
+        let s_word = score_lrclib_record(&word_synced, "Starboy", "The Weeknd", Some(230.0));
+        let s_line = score_lrclib_record(&line_synced_match, "Starboy", "The Weeknd", Some(230.0));
+        let s_cover = score_lrclib_record(&cover_wrong_duration, "Starboy", "The Weeknd", Some(230.0));
+
+        assert!(s_word > s_line, "Expected word-synced ({s_word}) > line-synced ({s_line})");
+        assert!(s_line > s_cover, "Expected artist+duration match ({s_line}) > drifted cover ({s_cover})");
     }
 }

@@ -55,12 +55,10 @@ impl Default for PlaybackPlayState {
     }
 }
 
-/// Active playback source reported to the frontend.
+/// Active playback source reported to the frontend (Apple Music exclusive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlaybackSource {
-    SystemMedia,
-    Spotify,
     AppleMusic,
 }
 
@@ -167,8 +165,6 @@ pub struct AppSettings {
     pub reduced_motion: bool,
     pub always_on_top: bool,
     pub compact_mode: bool,
-    pub prefer_source: String,
-    pub spotify_client_id: String,
     pub show_word_sync: bool,
     pub font_scale: f32,
     #[serde(default = "default_cinematic_intensity")]
@@ -199,19 +195,6 @@ fn default_visual_effects_enabled() -> bool {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        let bundled_client_id = option_env!("VERSE_SPOTIFY_CLIENT_ID")
-            .or(option_env!("SPOTIFY_CLIENT_ID"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let env_client_id = std::env::var("VERSE_SPOTIFY_CLIENT_ID")
-            .or_else(|_| std::env::var("SPOTIFY_CLIENT_ID"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or(bundled_client_id)
-            .unwrap_or_default();
-
         Self {
             visual_mode: default_visual_mode(),
             theme: "dark".to_string(),
@@ -219,8 +202,6 @@ impl Default for AppSettings {
             reduced_motion: false,
             always_on_top: false,
             compact_mode: false,
-            prefer_source: "auto".to_string(),
-            spotify_client_id: env_client_id,
             show_word_sync: true,
             font_scale: 1.0,
             cinematic_intensity: default_cinematic_intensity(),
@@ -231,25 +212,12 @@ impl Default for AppSettings {
     }
 }
 
-/// Current Spotify PKCE OAuth connection status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpotifyStatus {
-    pub configured: bool,
-    pub connected: bool,
-    pub expires_at_unix: Option<i64>,
-    pub last_error: Option<String>,
-    pub redirect_uri: String,
-}
-
 /// Runtime platform capabilities and known limitations reported to the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformCapabilities {
     pub os: String,
-    pub gsmtc_supported: bool,
     pub apple_music_supported: bool,
-    pub spotify_pkce_supported: bool,
     pub app_data_dir: String,
     pub limitations: Vec<String>,
 }

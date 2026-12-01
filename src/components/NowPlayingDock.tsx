@@ -1,9 +1,8 @@
-import { AudioLines, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
 import { isIdlePlayback } from "../lib/tauri";
 import type {
-  PlaybackSource,
   PlaybackState,
   ResolvedTheme,
 } from "../types/verse";
@@ -21,72 +20,25 @@ interface NowPlayingDockProps {
   onOpenLyricsSearch?: () => void;
 }
 
-function SourceIcon({
-  source,
-  isLight,
-}: {
-  source: PlaybackSource;
-  isLight: boolean;
-}) {
-  if (source === "spotify") {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        aria-hidden="true"
-        className={`h-3.5 w-3.5 ${
-          isLight ? "text-emerald-700/80" : "text-emerald-400/85"
-        }`}
-      >
-        <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="1.75" />
-        <path
-          d="M7.5 9.8c2.9-.8 6.4-.5 9 .9M8.3 12.8c2.4-.6 5.1-.4 7.3.7M9.1 15.6c1.8-.4 3.8-.3 5.4.5"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-
-  if (source === "appleMusic") {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        aria-hidden="true"
-        className={`h-3.5 w-3.5 ${
-          isLight ? "text-rose-600/85" : "text-rose-400/85"
-        }`}
-      >
-        <path
-          d="M9 17.5a2.5 2.5 0 1 1-1.8-2.4V7.2l10-2.2v9.5a2.5 2.5 0 1 1-1.8-2.4V8.3l-6.4 1.4v7.8Z"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    );
-  }
-
+function AppleMusicIcon({ isLight }: { isLight: boolean }) {
   return (
-    <AudioLines
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
       aria-hidden="true"
-      className={`h-3.5 w-3.5 ${isLight ? "text-zinc-600" : "text-zinc-400"}`}
-    />
+      className={`h-3.5 w-3.5 ${
+        isLight ? "text-rose-600/85" : "text-rose-400/85"
+      }`}
+    >
+      <path
+        d="M9 17.5a2.5 2.5 0 1 1-1.8-2.4V7.2l10-2.2v9.5a2.5 2.5 0 1 1-1.8-2.4V8.3l-6.4 1.4v7.8Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
-}
-
-function getSourceTitle(source: PlaybackSource): string {
-  switch (source) {
-    case "spotify":
-      return "Spotify — Playback Settings (S)";
-    case "appleMusic":
-      return "Apple Music — Playback Settings (S)";
-    default:
-      return "System Media — Playback Settings (S)";
-  }
 }
 
 export function NowPlayingDock({
@@ -192,11 +144,11 @@ export function NowPlayingDock({
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  title={getSourceTitle(playback.source)}
-                  aria-label={getSourceTitle(playback.source)}
+                  title="Apple Music — Settings (S)"
+                  aria-label="Apple Music — Settings (S)"
                   className={iconBtn}
                 >
-                  <SourceIcon source={playback.source} isLight={isLight} />
+                  <AppleMusicIcon isLight={isLight} />
                 </button>
               )}
 

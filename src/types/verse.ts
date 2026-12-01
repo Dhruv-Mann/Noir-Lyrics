@@ -1,8 +1,6 @@
-export type PlaybackSource = "systemMedia" | "spotify" | "appleMusic";
+export type PlaybackSource = "appleMusic";
 
 export type PlaybackPlayState = "playing" | "paused" | "buffering" | "idle";
-
-export type PreferSource = "auto" | "system" | "spotify" | "apple_music";
 
 export type VisualMode = "neural";
 
@@ -98,26 +96,14 @@ export interface AppSettings {
   reducedMotion: boolean;
   alwaysOnTop: boolean;
   compactMode: boolean;
-  preferSource: PreferSource;
-  spotifyClientId: string;
   showWordSync: boolean;
   fontScale: number;
   lyricOffsetMs: number;
 }
 
-export interface SpotifyStatus {
-  configured: boolean;
-  connected: boolean;
-  expiresAtUnix?: number | null;
-  lastError?: string | null;
-  redirectUri: string;
-}
-
 export interface PlatformCapabilities {
   os: string;
-  gsmtcSupported: boolean;
   appleMusicSupported: boolean;
-  spotifyPkceSupported: boolean;
   appDataDir: string;
   limitations: string[];
 }

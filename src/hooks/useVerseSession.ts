@@ -9,29 +9,24 @@ import { cycleVisualMode, normalizeVisualMode, VISUAL_MODES } from "../lib/modes
 import {
   applyLyricsCandidate,
   DEFAULT_SETTINGS,
-  disconnectSpotify,
   fetchLyrics,
   getArtworkSrc,
   getPlaybackState,
   getPlatformCapabilities,
   getSettings,
-  getSpotifyStatus,
   getSystemTheme,
   isIdlePlayback,
   isTauriRuntime,
   isWindowFullscreen,
   isWindowMaximized,
   listenPlaybackStateChanged,
-  listenSpotifyStatusChanged,
   listenSystemThemeChanged,
   listenWindowFocusChanged,
   listenWindowResized,
   saveSettings,
-  setPlaybackSource,
   setWindowAlwaysOnTop,
   setWindowFullscreen,
   setWindowSize,
-  startSpotifyAuth,
 } from "../lib/tauri";
 import type {
   AppSettings,
@@ -40,19 +35,16 @@ import type {
   LyricsResult,
   PlaybackClock,
   PlaybackPlayState,
-  PlaybackSource,
   PlaybackState,
   PlatformCapabilities,
-  PreferSource,
   ResolvedTheme,
-  SpotifyStatus,
   ThemeMode,
   VisualMode,
 } from "../types/verse";
 
 const IDLE_TIMEOUT_MS = 3200;
-const POLL_INTERVAL_MS = 450;
 const BACKUP_POLL_INTERVAL_MS = 2000;
+const PREVIEW_POLL_INTERVAL_MS = 1000;
 const UI_PROGRESS_TICK_MS = 100;
 
 export interface VerseSession {
@@ -65,7 +57,6 @@ export interface VerseSession {
   settings: AppSettings;
   resolvedTheme: ResolvedTheme;
   palette: ColorPalette;
-  spotifyStatus: SpotifyStatus;
   capabilities: PlatformCapabilities | null;
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
@@ -85,16 +76,13 @@ export interface VerseSession {
   toggleAlwaysOnTop: () => void;
   toggleFullscreen: () => void;
   toggleCompactMode: () => void;
-  changePreferSource: (source: PreferSource) => Promise<void>;
-  connectSpotify: (clientId: string) => Promise<void>;
-  disconnectSpotifyAuth: () => Promise<void>;
   retryLyrics: () => void;
   selectLyricsCandidate: (candidate: LyricsCandidate) => Promise<void>;
   wakeChrome: () => void;
 }
 
 const INITIAL_PLAYBACK: PlaybackState = {
-  source: "systemMedia",
+  source: "appleMusic",
   isPlaying: false,
   playbackStatus: "idle",
   trackId: "",
@@ -117,13 +105,6 @@ export function useVerseSession(): VerseSession {
   const [lyricsLoading, setLyricsLoading] = useState<boolean>(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [palette, setPalette] = useState<ColorPalette>(DEFAULT_PALETTE);
-  const [spotifyStatus, setSpotifyStatus] = useState<SpotifyStatus>({
-    configured: false,
-    connected: false,
-    expiresAtUnix: null,
-    lastError: null,
-    redirectUri: "http://127.0.0.1:43821/callback",
-  });
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [isIdle, setIsIdle] = useState<boolean>(false);
@@ -153,9 +134,10 @@ export function useVerseSession(): VerseSession {
   const pollSeqRef = useRef<number>(0);
   const lastAppliedSeqRef = useRef<number>(0);
   const lastBackendSyncSeqRef = useRef<number>(0);
-  const playbackSourceRef = useRef<PlaybackSource>(INITIAL_PLAYBACK.source);
   const latestPlaybackRef = useRef<PlaybackState>(INITIAL_PLAYBACK);
   latestPlaybackRef.current = playback;
+  const latestLyricsRef = useRef<LyricsResult | null>(null);
+  latestLyricsRef.current = lyrics;
   const activeTrackKeyRef = useRef<string>("");
   const activeSongMetaRef = useRef<string>("");
   const loadedTrackKeyRef = useRef<string>("");
@@ -163,6 +145,9 @@ export function useVerseSession(): VerseSession {
   const blockedRegressionsTotalRef = useRef<number>(0);
   const idleClearTimerRef = useRef<number | null>(null);
   const artistDebounceTimerRef = useRef<number | null>(null);
+  const lyricsRetryTimerRef = useRef<number | null>(null);
+  const lyricsRetryAttemptRef = useRef<number>(0);
+  const lastWakeResyncPerfRef = useRef<number>(0);
   const lyricsSeqRef = useRef<number>(0);
   const idleTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
@@ -267,7 +252,7 @@ export function useVerseSession(): VerseSession {
       const ipcAgeMs =
         rawIpcLag >= 0 && rawIpcLag <= 1500
           ? rawIpcLag
-          : reqStartPerf !== undefined && next.source !== "spotify"
+          : reqStartPerf !== undefined
           ? Math.min(25, rttMs * 0.5)
           : 0;
       const anchorPerf = nowPerf - sampleAgeMs - ipcAgeMs;
@@ -297,7 +282,6 @@ export function useVerseSession(): VerseSession {
         lastBackendSyncSeqRef.current = next.syncSeq;
       }
 
-      playbackSourceRef.current = next.source;
       setPlayback(next);
 
       const clock = playbackClockRef.current;
@@ -414,35 +398,42 @@ export function useVerseSession(): VerseSession {
   useEffect(() => {
     let cancelled = false;
     let unlistenPlayback: (() => void) | null = null;
-    let unlistenSpotify: (() => void) | null = null;
     let unlistenTheme: (() => void) | null = null;
     let unlistenResize: (() => void) | null = null;
     let unlistenFocus: (() => void) | null = null;
     let resizeSyncTimer: number | null = null;
 
-    const triggerImmediateSync = (snap = false) => {
-      const reqStarted = performance.now();
-      const mySeq = ++pollSeqRef.current;
+    const triggerWakeResync = () => {
+      const now = performance.now();
+      if (now - lastWakeResyncPerfRef.current < 250) return;
+      lastWakeResyncPerfRef.current = now;
+
+      // Gentle non-destructive sync check when returning from minimize, Alt+Tab, or Virtual Desktop switch
       void getPlaybackState()
         .then((pb) => {
-          if (!cancelled) applyPlaybackState(pb, snap, reqStarted, mySeq);
+          if (!cancelled) applyPlaybackState(pb, false);
         })
-        .catch(() => {
-          // Ignore transient sync error on focus/resize
-        });
+        .catch(() => {});
+
+      const curPb = latestPlaybackRef.current;
+      if (
+        latestLyricsRef.current?.status === "error" &&
+        !isIdlePlayback(curPb) &&
+        !inFlightTrackMetaRef.current
+      ) {
+        void loadTrackAssets(curPb, true);
+      }
     };
 
     const onVisibilitySnap = () => {
       if (document.visibilityState === "visible") {
-        // Gentle non-destructive sync check only after returning from hidden/minimized state
-        void getPlaybackState()
-          .then((pb) => {
-            if (!cancelled) applyPlaybackState(pb, false);
-          })
-          .catch(() => {});
+        triggerWakeResync();
       }
     };
-    const onBrowserFocus = () => setIsWindowFocused(true);
+    const onBrowserFocus = () => {
+      setIsWindowFocused(true);
+      triggerWakeResync();
+    };
     const onBrowserBlur = () => setIsWindowFocused(false);
     document.addEventListener("visibilitychange", onVisibilitySnap);
     window.addEventListener("focus", onBrowserFocus);
@@ -452,7 +443,6 @@ export function useVerseSession(): VerseSession {
       try {
         const [
           loadedSettings,
-          status,
           caps,
           initialPlayback,
           initialOsTheme,
@@ -460,7 +450,6 @@ export function useVerseSession(): VerseSession {
           initialFullscreen,
         ] = await Promise.all([
           getSettings(),
-          getSpotifyStatus(),
           getPlatformCapabilities(),
           getPlaybackState(),
           getSystemTheme(),
@@ -477,7 +466,6 @@ export function useVerseSession(): VerseSession {
         if (inTauri && loadedSettings.compactMode) {
           void saveSettings(startupSettings);
         }
-        setSpotifyStatus(status);
         setCapabilities(caps);
         setOsTheme(initialOsTheme);
         setIsMaximized(initialMax);
@@ -503,13 +491,6 @@ export function useVerseSession(): VerseSession {
           }
         });
 
-        unlistenSpotify = await listenSpotifyStatusChanged((nextStatus) => {
-          if (!cancelled) {
-            setSpotifyStatus(nextStatus);
-            triggerImmediateSync(true);
-          }
-        });
-
         unlistenTheme = await listenSystemThemeChanged((nextTheme) => {
           if (!cancelled) setOsTheme(nextTheme);
         });
@@ -522,7 +503,12 @@ export function useVerseSession(): VerseSession {
         });
 
         unlistenFocus = await listenWindowFocusChanged((focused) => {
-          if (!cancelled) setIsWindowFocused(focused);
+          if (!cancelled) {
+            setIsWindowFocused(focused);
+            if (focused) {
+              triggerWakeResync();
+            }
+          }
         });
       } catch (err) {
         console.warn("Initialization error:", err);
@@ -536,7 +522,6 @@ export function useVerseSession(): VerseSession {
       window.removeEventListener("focus", onBrowserFocus);
       window.removeEventListener("blur", onBrowserBlur);
       if (unlistenPlayback) unlistenPlayback();
-      if (unlistenSpotify) unlistenSpotify();
       if (unlistenTheme) unlistenTheme();
       if (unlistenResize) unlistenResize();
       if (unlistenFocus) unlistenFocus();
@@ -548,14 +533,12 @@ export function useVerseSession(): VerseSession {
     let active = true;
     let timeoutId: number | null = null;
 
-    // Sequential backup poll: 2000ms when Tauri WinRT push events drive local players (non-Spotify),
-    // or 450ms when Spotify PKCE or browser preview relies on polling.
+    // Sequential backup poll: 2000ms in Tauri WinRT push mode, 1000ms in browser preview
     const scheduleNext = () => {
       if (!active) return;
-      const intervalMs =
-        isTauriRuntime() && playbackSourceRef.current !== "spotify"
-          ? BACKUP_POLL_INTERVAL_MS
-          : POLL_INTERVAL_MS;
+      const intervalMs = isTauriRuntime()
+        ? BACKUP_POLL_INTERVAL_MS
+        : PREVIEW_POLL_INTERVAL_MS;
       timeoutId = window.setTimeout(() => {
         void runPoll();
       }, intervalMs);
@@ -645,7 +628,9 @@ export function useVerseSession(): VerseSession {
         forceRefresh,
       });
       if (seq === lyricsSeqRef.current) {
-        loadedTrackKeyRef.current = metaKey;
+        if (res.status !== "error") {
+          loadedTrackKeyRef.current = metaKey;
+        }
         setLyrics(res);
         setLyricsLoading(false);
       }
@@ -715,6 +700,52 @@ export function useVerseSession(): VerseSession {
     void loadTrackAssets(playback);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [songMetaIdentity, loadTrackAssets]);
+
+  // Reset network retry counter on track switch
+  useEffect(() => {
+    lyricsRetryAttemptRef.current = 0;
+  }, [songMetaIdentity]);
+
+  // Automatic Wi-Fi / network recovery for failed lyric fetches (exponential backoff + online listener)
+  useEffect(() => {
+    if (lyricsRetryTimerRef.current !== null) {
+      window.clearTimeout(lyricsRetryTimerRef.current);
+      lyricsRetryTimerRef.current = null;
+    }
+
+    if (!hasActiveTrack || lyrics?.status !== "error") {
+      if (lyrics && lyrics.status !== "error") {
+        lyricsRetryAttemptRef.current = 0;
+      }
+      return;
+    }
+
+    const BACKOFF_MS = [3000, 8000, 20000];
+    const attemptIdx = Math.min(lyricsRetryAttemptRef.current, BACKOFF_MS.length - 1);
+    const delayMs = BACKOFF_MS[attemptIdx];
+
+    lyricsRetryTimerRef.current = window.setTimeout(() => {
+      lyricsRetryTimerRef.current = null;
+      if (inFlightTrackMetaRef.current) return;
+      lyricsRetryAttemptRef.current += 1;
+      void loadTrackAssets(latestPlaybackRef.current, true);
+    }, delayMs);
+
+    const onOnline = () => {
+      if (inFlightTrackMetaRef.current) return;
+      lyricsRetryAttemptRef.current = 0;
+      void loadTrackAssets(latestPlaybackRef.current, true);
+    };
+    window.addEventListener("online", onOnline);
+
+    return () => {
+      window.removeEventListener("online", onOnline);
+      if (lyricsRetryTimerRef.current !== null) {
+        window.clearTimeout(lyricsRetryTimerRef.current);
+        lyricsRetryTimerRef.current = null;
+      }
+    };
+  }, [hasActiveTrack, lyrics, songMetaIdentity, loadTrackAssets]);
 
   // Also re-extract palette if artwork arrives slightly after track metadata (e.g. GSMTC thumbnail async load)
   useEffect(() => {
@@ -807,37 +838,6 @@ export function useVerseSession(): VerseSession {
       void setWindowSize(1160, 760);
     }
   }, [updateSettings]);
-
-  const changePreferSource = useCallback(
-    async (preferSource: PreferSource) => {
-      updateSettings({ preferSource });
-      try {
-        const next = await setPlaybackSource(preferSource);
-        applyPlaybackState(next, true);
-      } catch (err) {
-        console.warn("setPlaybackSource error:", err);
-      }
-    },
-    [updateSettings, applyPlaybackState]
-  );
-
-  const connectSpotify = useCallback(
-    async (clientId: string) => {
-      updateSettings({ spotifyClientId: clientId });
-      const status = await startSpotifyAuth(clientId);
-      setSpotifyStatus(status);
-      const next = await getPlaybackState();
-      applyPlaybackState(next, true);
-    },
-    [updateSettings, applyPlaybackState]
-  );
-
-  const disconnectSpotifyAuth = useCallback(async () => {
-    const status = await disconnectSpotify();
-    setSpotifyStatus(status);
-    const next = await getPlaybackState();
-    applyPlaybackState(next, true);
-  }, [applyPlaybackState]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -972,7 +972,6 @@ export function useVerseSession(): VerseSession {
       settings,
       resolvedTheme,
       palette,
-      spotifyStatus,
       capabilities,
       settingsOpen,
       setSettingsOpen,
@@ -992,9 +991,6 @@ export function useVerseSession(): VerseSession {
       toggleAlwaysOnTop,
       toggleFullscreen,
       toggleCompactMode,
-      changePreferSource,
-      connectSpotify,
-      disconnectSpotifyAuth,
       retryLyrics,
       selectLyricsCandidate,
       wakeChrome,
@@ -1008,7 +1004,6 @@ export function useVerseSession(): VerseSession {
       settings,
       resolvedTheme,
       palette,
-      spotifyStatus,
       capabilities,
       settingsOpen,
       isIdle,
@@ -1026,9 +1021,6 @@ export function useVerseSession(): VerseSession {
       toggleAlwaysOnTop,
       toggleFullscreen,
       toggleCompactMode,
-      changePreferSource,
-      connectSpotify,
-      disconnectSpotifyAuth,
       retryLyrics,
       selectLyricsCandidate,
       wakeChrome,
