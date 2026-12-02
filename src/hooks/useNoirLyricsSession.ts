@@ -314,8 +314,8 @@ export function useNoirLyricsSession(): NoirLyricsSession {
       const delta = next.positionMs - predictedNow;
       const absDrift = Math.abs(delta);
 
-      // Update dev/verification telemetry without cluttering UI
-      if (typeof window !== "undefined") {
+      // Update dev verification telemetry without polluting production globals
+      if (import.meta.env.DEV && typeof window !== "undefined") {
         (window as unknown as Record<string, unknown>).__NOIR_LYRICS_SYNC_TELEMETRY__ = {
           source: next.source,
           status: nextStatus,

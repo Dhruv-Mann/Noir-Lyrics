@@ -1,3 +1,4 @@
+mod logging;
 mod lrc;
 mod lyrics_client;
 mod media_linux;
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use storage::Storage;
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
 
 const SESSION_DROPOUT_GRACE_MS: u128 = 1500;
 
@@ -53,7 +55,9 @@ impl AppState {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
         let _ = self.http.set(built);
-        Ok(self.http.get().expect("OnceLock initialized"))
+        self.http
+            .get()
+            .ok_or_else(|| "Failed to retrieve initialized HTTP client".to_string())
     }
 }
 
@@ -285,6 +289,19 @@ async fn export_sync_trace(state: State<'_, AppState>) -> Result<String, String>
 }
 
 #[tauri::command]
+async fn open_logs_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let dir = logging::logs_dir_for_app(&state.app_data_dir);
+    let dir_str = dir.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(dir_str.clone(), None::<&str>)
+        .map_err(|e| format!("Failed to open logs folder: {e}"))?;
+    Ok(dir_str)
+}
+
+#[tauri::command]
 async fn mark_window_ready(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -304,10 +321,19 @@ async fn mark_window_ready(
     if first_show {
         let _ = window.show();
         let _ = window.set_focus();
-        eprintln!(
-            "[NoirLyrics][PERF] Cold start first-frame window visible in {}ms (frontend={:?}ms)",
-            elapsed_ms, frontend_ready_ms
+        logging::write_log_line(
+            "INFO",
+            &format!(
+                "Cold start first-frame window visible in {}ms (frontend={:?}ms)",
+                elapsed_ms, frontend_ready_ms
+            ),
         );
+        if logging::sync_debug_enabled() {
+            eprintln!(
+                "[NoirLyrics][PERF] Cold start first-frame window visible in {}ms (frontend={:?}ms)",
+                elapsed_ms, frontend_ready_ms
+            );
+        }
     }
     Ok(elapsed_ms)
 }
@@ -529,7 +555,7 @@ fn persist_current_window_geometry(win: &tauri::WebviewWindow) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let started_at = Instant::now();
-    tauri::Builder::default()
+    match tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
@@ -544,12 +570,14 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|e| format!("Failed to resolve Tauri app_data_dir: {e}"))?;
             storage::migrate_legacy_appdata_if_needed(&app_data_dir);
+            logging::init_logging(&app_data_dir);
             let db_path = storage::db_path_in_dir(&app_data_dir);
             let storage = Arc::new(Storage::new(db_path)?);
             let version = current_app_version();
             if let Ok(true) = storage.sync_app_version(version) {
-                eprintln!(
-                    "[NoirLyrics][STORAGE] App version {version} initialized; refreshed stale lyrics cache while preserving preferences."
+                logging::write_log_line(
+                    "INFO",
+                    &format!("Initialized app version {version}; preserved preferences and refreshed stale lyrics cache"),
                 );
             }
             let initial_settings = storage.load_settings()?;
@@ -682,19 +710,30 @@ pub fn run() {
             get_track_offset,
             save_track_offset,
             export_sync_trace,
+            open_logs_folder,
             mark_window_ready,
             get_platform_capabilities,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Noir-Lyrics Tauri application")
-        .run(|_app_handle, event| {
-            if matches!(
-                event,
-                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-            ) {
-                media_windows::shutdown_media_watcher();
-            }
-        });
+    {
+        Ok(app) => {
+            app.run(|_app_handle, event| {
+                if matches!(
+                    event,
+                    tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+                ) {
+                    media_windows::shutdown_media_watcher();
+                }
+            });
+        }
+        Err(err) => {
+            logging::write_log_line(
+                "ERROR",
+                &format!("Failed to build Noir-Lyrics Tauri application: {err}"),
+            );
+            eprintln!("[NoirLyrics][ERROR] Failed to build Noir-Lyrics Tauri application: {err}");
+        }
+    }
 }
 
 #[cfg(test)]

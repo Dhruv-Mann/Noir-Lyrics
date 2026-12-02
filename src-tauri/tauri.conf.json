@@ -30,7 +30,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob: https://*.mzstatic.com; connect-src 'self' https://lrclib.net;"
+      "csp": "default-src 'self' 'unsafe-inline' data: blob:; img-src 'self' data: blob: https://*.mzstatic.com; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"
     }
   },
   "bundle": {

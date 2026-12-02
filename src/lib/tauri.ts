@@ -520,6 +520,13 @@ export async function exportSyncTrace(): Promise<string> {
   return invoke<string>("export_sync_trace");
 }
 
+export async function openLogsFolder(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Unavailable in browser preview (desktop runtime only)";
+  }
+  return invoke<string>("open_logs_folder");
+}
+
 export async function markWindowReady(frontendReadyMs?: number): Promise<number> {
   if (!isTauriRuntime()) {
     return frontendReadyMs ?? 0;

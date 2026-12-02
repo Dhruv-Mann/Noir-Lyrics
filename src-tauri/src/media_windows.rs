@@ -335,9 +335,13 @@ fn resolve_timeline_position_with_meta(
                         0
                     };
                     let started_pos = base_pos.saturating_add(valid_delta);
-                    eprintln!(
-                        "[NoirLyrics][SYNC][media_windows] Audio start detected on '{track_id}': raw={raw_pos_ms}ms, wasapi={wasapi_audio_active:?}, saw_silence={next_saw_wasapi_silence}, delta={valid_delta}ms -> {started_pos}ms"
-                    );
+                    if crate::logging::sync_debug_enabled() {
+                        let msg = format!(
+                            "Audio start detected on '{track_id}': raw={raw_pos_ms}ms, wasapi={wasapi_audio_active:?}, saw_silence={next_saw_wasapi_silence}, delta={valid_delta}ms -> {started_pos}ms"
+                        );
+                        crate::logging::write_log_line("SYNC", &msg);
+                        eprintln!("[NoirLyrics][SYNC][media_windows] {msg}");
+                    }
                     next_anchor_pos = started_pos as f64;
                     started_pos
                 }
@@ -385,10 +389,14 @@ fn resolve_timeline_position_with_meta(
 
                 if is_fresh_nonzero_scrub {
                     let snapped = scrub_meas;
-                    eprintln!(
-                        "[NoirLyrics][SYNC][media_windows] Immediate non-zero scrub on '{track_id}': {:.0}ms -> {snapped}ms (raw {}ms -> {raw_pos_ms}ms)",
-                        est_now, prev.raw_pos_ms
-                    );
+                    if crate::logging::sync_debug_enabled() {
+                        let msg = format!(
+                            "Immediate non-zero scrub on '{track_id}': {:.0}ms -> {snapped}ms (raw {}ms -> {raw_pos_ms}ms)",
+                            est_now, prev.raw_pos_ms
+                        );
+                        crate::logging::write_log_line("SYNC", &msg);
+                        eprintln!("[NoirLyrics][SYNC][media_windows] {msg}");
+                    }
                     next_anchor_wall = now;
                     next_anchor_pos = snapped as f64;
                     next_resid.clear();
@@ -425,10 +433,14 @@ fn resolve_timeline_position_with_meta(
                                     meas.round().max(0.0) as u64
                                 };
 
-                                eprintln!(
-                                    "[NoirLyrics][SYNC][media_windows] Confirmed seek/stall on '{track_id}': {:.0}ms -> {restart_adjusted}ms (raw {}ms -> {raw_pos_ms}ms)",
-                                    est_now, prev.raw_pos_ms
-                                );
+                                if crate::logging::sync_debug_enabled() {
+                                    let msg = format!(
+                                        "Confirmed seek/stall on '{track_id}': {:.0}ms -> {restart_adjusted}ms (raw {}ms -> {raw_pos_ms}ms)",
+                                        est_now, prev.raw_pos_ms
+                                    );
+                                    crate::logging::write_log_line("SYNC", &msg);
+                                    eprintln!("[NoirLyrics][SYNC][media_windows] {msg}");
+                                }
                                 next_resid.clear();
                                 next_pending_seek = 0;
                                 authoritative = true;
@@ -545,11 +557,15 @@ fn resolve_timeline_position_with_meta(
                     .map_or(raw_pos_ms, |d| raw_pos_ms.saturating_add(d))
             };
 
-            eprintln!(
-                "[NoirLyrics][SYNC][media_windows] Track transition -> '{track_id}': raw={raw_pos_ms}ms, delta={winrt_delta_ms:?}ms, stale_ignored={}, awaiting_audio={}, resolved={resolved}ms",
-                next_ignored_stale.is_some(),
-                next_awaiting_audio_start
-            );
+            if crate::logging::sync_debug_enabled() {
+                let msg = format!(
+                    "Track transition -> '{track_id}': raw={raw_pos_ms}ms, delta={winrt_delta_ms:?}ms, stale_ignored={}, awaiting_audio={}, resolved={resolved}ms",
+                    next_ignored_stale.is_some(),
+                    next_awaiting_audio_start
+                );
+                crate::logging::write_log_line("SYNC", &msg);
+                eprintln!("[NoirLyrics][SYNC][media_windows] {msg}");
+            }
             next_anchor_pos = resolved as f64;
             resolved
         }

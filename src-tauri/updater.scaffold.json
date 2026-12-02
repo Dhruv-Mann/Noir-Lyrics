@@ -1,0 +1,18 @@
+{
+  "_comment": "TODO: Auto-updater scaffold ONLY. Do NOT merge into tauri.conf.json until you generate your Tauri minisign keys (`npx tauri signer generate -w ~/.tauri/noir-lyrics.key`), paste the public key below, host latest.json on GitHub Releases, and install tauri-plugin-updater.",
+  "bundle": {
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "active": false,
+      "pubkey": "REPLACE_WITH_MINISIGN_PUBLIC_KEY",
+      "endpoints": [
+        "https://github.com/Dhruv-Mann/Noir-Lyrics/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

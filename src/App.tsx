@@ -13,7 +13,7 @@ import { useNoirLyricsSession } from "./hooks/useNoirLyricsSession";
 import { rgbToCss } from "./lib/colorExtract";
 import { findActiveLineIndex } from "./lib/lyricSync";
 import { getModeMeta } from "./lib/modes";
-import { getArtworkSrc, isIdlePlayback } from "./lib/tauri";
+import { getArtworkSrc, isIdlePlayback, openLogsFolder } from "./lib/tauri";
 
 // Code-split Neural Constellation 3D stage
 const NeuralConstellationMode = lazy(
@@ -481,6 +481,7 @@ export function App() {
         onClearCache={clearAppCache}
         onResetAppData={resetAllAppData}
         onExportSyncTrace={exportSyncTraceLog}
+        onOpenLogsFolder={openLogsFolder}
         onShowGuide={() => {
           setSettingsOpen(false);
           setOnboardingForceOpen(true);

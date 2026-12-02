@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   Database,
   FileDown,
+  FolderOpen,
   HelpCircle,
   Info,
   Keyboard,
@@ -46,6 +47,7 @@ interface SettingsDrawerProps {
   onClearCache?: () => Promise<void>;
   onResetAppData?: () => Promise<void>;
   onExportSyncTrace?: () => Promise<string>;
+  onOpenLogsFolder?: () => Promise<string>;
   onShowGuide?: () => void;
   onOpenAbout?: () => void;
 }
@@ -76,6 +78,7 @@ export function SettingsDrawer({
   onClearCache,
   onResetAppData,
   onExportSyncTrace,
+  onOpenLogsFolder,
   onShowGuide,
   onOpenAbout,
 }: SettingsDrawerProps) {
@@ -651,25 +654,48 @@ export function SettingsDrawer({
                   endorsed by Apple Inc.
                 </p>
 
-                {onExportSyncTrace && (
+                {(onExportSyncTrace || onOpenLogsFolder) && (
                   <div className="space-y-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void onExportSyncTrace().then(
-                          (path) => setTraceNotice(`Saved: ${path}`),
-                          (err) => setTraceNotice(`Export failed: ${String(err)}`)
-                        );
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                        isLight
-                          ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
-                          : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
-                      }`}
-                    >
-                      <FileDown className="h-3.5 w-3.5" />
-                      Export Sync Trace (CSV)
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onExportSyncTrace && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onExportSyncTrace().then(
+                              (path) => setTraceNotice(`Saved: ${path}`),
+                              (err) => setTraceNotice(`Export failed: ${String(err)}`)
+                            );
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                            isLight
+                              ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
+                              : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
+                          }`}
+                        >
+                          <FileDown className="h-3.5 w-3.5" />
+                          Export Sync Trace (CSV)
+                        </button>
+                      )}
+                      {onOpenLogsFolder && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onOpenLogsFolder().then(
+                              (path) => setTraceNotice(`Opened: ${path}`),
+                              (err) => setTraceNotice(`Open failed: ${String(err)}`)
+                            );
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                            isLight
+                              ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
+                              : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
+                          }`}
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          Open Logs Folder
+                        </button>
+                      )}
+                    </div>
                     {traceNotice && (
                       <p className={`break-all font-time text-[10px] ${mutedText}`}>
                         {traceNotice}

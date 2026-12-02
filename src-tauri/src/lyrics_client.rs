@@ -194,12 +194,16 @@ pub async fn fetch_lyrics(
             if duration_matches_track(&cached, duration_ms) {
                 return cached;
             }
-            eprintln!(
-                "[NoirLyrics][LYRICS] Cached lyrics for '{}' failed duration check (track={:?}ms, end={}ms); re-fetching",
-                raw_title,
-                duration_ms,
-                cached.synced_lines.last().map(|l| l.end_ms).unwrap_or(0),
-            );
+            if crate::logging::sync_debug_enabled() {
+                let msg = format!(
+                    "Cached lyrics for '{}' failed duration check (track={:?}ms, end={}ms); re-fetching",
+                    raw_title,
+                    duration_ms,
+                    cached.synced_lines.last().map(|l| l.end_ms).unwrap_or(0),
+                );
+                crate::logging::write_log_line("LYRICS", &msg);
+                eprintln!("[NoirLyrics][LYRICS] {msg}");
+            }
         }
     }
 
