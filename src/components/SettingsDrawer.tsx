@@ -59,11 +59,11 @@ export function SettingsDrawer({
   const isLight = resolvedTheme === "light";
   const panelStyle = isLight
     ? "border-black/10 bg-[#f8f5ee]/94 text-zinc-900"
-    : "border-white/10 bg-[#0b0d13]/92 text-zinc-100";
+    : "border-[#F2EDE4]/10 bg-[#0A0A0B]/95 text-[#F2EDE4]";
   const cardStyle = isLight
     ? "border-black/8 bg-black/[0.03]"
-    : "border-white/8 bg-white/[0.035]";
-  const mutedText = isLight ? "text-zinc-600" : "text-zinc-400";
+    : "border-[#F2EDE4]/8 bg-[#F2EDE4]/[0.03]";
+  const mutedText = isLight ? "text-zinc-600" : "text-[#F2EDE4]/60";
 
   const hasActiveTrack = !isIdlePlayback(playback);
   const isBuffering =
@@ -471,10 +471,10 @@ export function SettingsDrawer({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] opacity-85">
                     <span
-                      className="h-2 w-2 rounded-full bg-[#fb3b5a]"
+                      className="h-2 w-2 rounded-full bg-[#C9A96A]"
                       style={{
                         boxShadow: isPlayingNow
-                          ? "0 0 8px rgba(251, 59, 90, 0.75)"
+                          ? "0 0 8px rgba(201, 169, 106, 0.75)"
                           : undefined,
                       }}
                     />

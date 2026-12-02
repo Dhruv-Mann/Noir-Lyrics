@@ -140,7 +140,7 @@ export function TitleBar({
             className={`rounded-full border px-3.5 py-1 text-[11px] font-medium tracking-wide backdrop-blur-xl transition-colors ${
               isLight
                 ? "border-black/10 bg-white/70 text-zinc-900 hover:bg-white/90"
-                : "border-white/12 bg-black/50 text-zinc-100 hover:bg-white/10"
+                : "border-[#F2EDE4]/12 bg-[#0A0A0B]/70 text-[#F2EDE4] hover:border-[#C9A96A]/45"
             }`}
           >
             <span className="hidden sm:inline">{activeMeta.label}</span>
@@ -154,7 +154,7 @@ export function TitleBar({
               className={`noir-scroll fixed left-1/2 top-13 z-50 max-h-[calc(100vh-76px)] w-56 -translate-x-1/2 overflow-y-auto rounded-2xl border p-1.5 shadow-2xl backdrop-blur-2xl ${
                 isLight
                   ? "border-black/10 bg-[#faf7f0]/95 text-zinc-900 shadow-black/15"
-                  : "border-white/12 bg-[#0b0d14]/94 text-zinc-100 shadow-black/80"
+                  : "border-[#F2EDE4]/12 bg-[#0A0A0B]/95 text-[#F2EDE4] shadow-black/80"
               }`}
             >
               <div className="space-y-0.5">

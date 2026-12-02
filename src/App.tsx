@@ -164,7 +164,7 @@ export function App() {
               className={`flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] transition ${
                 isLight
                   ? "bg-zinc-900 text-white hover:bg-zinc-800"
-                  : "bg-white text-zinc-950 hover:bg-zinc-200"
+                  : "bg-[#F2EDE4] text-[#0A0A0B] hover:bg-[#C9A96A]"
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
@@ -232,7 +232,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setLyricsSearchOpen(true)}
-                className="inline-flex items-center gap-1 rounded-full border border-purple-400/30 bg-purple-500/15 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-purple-200 transition hover:bg-purple-500/25"
+                className="inline-flex items-center gap-1 rounded-full border border-[#C9A96A]/35 bg-[#C9A96A]/15 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#C9A96A] transition hover:bg-[#C9A96A]/25"
               >
                 <Search className="h-3 w-3" />
                 Find Synced Match
@@ -309,7 +309,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setLyricsSearchOpen(true)}
-            className="flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200"
+            className="flex items-center gap-1.5 rounded-full bg-[#F2EDE4] px-4 py-2 text-xs font-semibold text-[#0A0A0B] transition hover:bg-[#C9A96A]"
           >
             <Search className="h-3.5 w-3.5" />
             Search Lyrics
@@ -336,7 +336,7 @@ export function App() {
       onMouseMove={wakeChrome}
       onContextMenu={handleStageContextMenu}
       className={`relative h-screen w-screen overflow-hidden ${
-        isLight ? "text-[#15161b]" : "text-[#f4f4f6]"
+        isLight ? "bg-[#f4f1ea] text-[#15161b]" : "bg-[#0A0A0B] text-[#F2EDE4]"
       }`}
     >
       <DynamicBackdrop

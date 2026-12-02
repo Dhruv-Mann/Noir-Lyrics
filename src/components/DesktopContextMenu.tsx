@@ -111,7 +111,7 @@ export function DesktopContextMenu({
       className={`noir-scroll fixed z-50 overflow-y-auto rounded-2xl border p-1.5 shadow-2xl backdrop-blur-2xl ${
         isLight
           ? "border-black/10 bg-[#f8f5ee]/94 text-zinc-900 shadow-black/15"
-          : "border-white/12 bg-[#0d1017]/92 text-zinc-100 shadow-black/70"
+          : "border-[#F2EDE4]/12 bg-[#0A0A0B]/94 text-[#F2EDE4] shadow-black/75"
       }`}
     >
       <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] opacity-50">

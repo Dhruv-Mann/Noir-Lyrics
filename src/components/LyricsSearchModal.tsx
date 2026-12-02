@@ -97,7 +97,7 @@ export function LyricsSearchModal({
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.18 }}
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#0a0b10] text-zinc-100 shadow-2xl"
+            className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[#F2EDE4]/12 bg-[#0A0A0B] text-[#F2EDE4] shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/10 px-4 py-3.5">
               <div>
@@ -106,7 +106,7 @@ export function LyricsSearchModal({
                 </h2>
                 <p className="text-[11px] text-zinc-400">
                   Queries LRCLIB &amp; NetEase · Current source:{" "}
-                  <span className="text-purple-300">
+                  <span className="text-[#C9A96A]">
                     {currentSourceName || "Auto"}
                   </span>
                 </p>
@@ -135,13 +135,13 @@ export function LyricsSearchModal({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Track name, artist, or romanized title…"
-                  className="w-full rounded-xl border border-white/12 bg-black/50 py-2 pl-8 pr-3 text-xs text-white outline-none transition focus:border-purple-400/60"
+                  className="w-full rounded-xl border border-[#F2EDE4]/12 bg-black/50 py-2 pl-8 pr-3 text-xs text-[#F2EDE4] outline-none transition focus:border-[#C9A96A]/70"
                 />
               </div>
               <button
                 type="submit"
                 disabled={loading || !query.trim()}
-                className="rounded-xl bg-white px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                className="rounded-xl bg-[#F2EDE4] px-3.5 py-2 text-xs font-semibold text-[#0A0A0B] transition hover:bg-[#C9A96A] disabled:opacity-40"
               >
                 {loading ? "Searching…" : "Search"}
               </button>
@@ -156,7 +156,7 @@ export function LyricsSearchModal({
 
               {loading && results.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-10 text-xs text-zinc-400">
-                  <Loader2 className="mb-2 h-5 w-5 animate-spin text-purple-400" />
+                  <Loader2 className="mb-2 h-5 w-5 animate-spin text-[#C9A96A]" />
                   Searching across multi-provider lyric catalogs…
                 </div>
               ) : results.length === 0 ? (
@@ -172,15 +172,15 @@ export function LyricsSearchModal({
                       type="button"
                       disabled={Boolean(applyingId)}
                       onClick={() => void handleChoose(cand)}
-                      className="flex w-full items-start justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-3 text-left transition hover:border-purple-400/40 hover:bg-purple-500/10 disabled:opacity-50"
+                      className="flex w-full items-start justify-between gap-3 rounded-xl border border-[#F2EDE4]/10 bg-[#F2EDE4]/[0.03] p-3 text-left transition hover:border-[#C9A96A]/45 hover:bg-[#C9A96A]/10 disabled:opacity-50"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-white">
+                          <span className="truncate text-xs font-semibold text-[#F2EDE4]">
                             {cand.trackTitle}
                           </span>
                           {cand.isWordSynced ? (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-purple-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-purple-200">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#C9A96A]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#C9A96A]">
                               <Sparkles className="h-2.5 w-2.5" />
                               Word-Synced
                             </span>

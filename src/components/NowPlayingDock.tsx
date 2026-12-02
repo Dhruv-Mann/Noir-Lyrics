@@ -1,4 +1,4 @@
-import { AlertTriangle, Search } from "lucide-react";
+import { AlertTriangle, Music2, Search } from "lucide-react";
 import { useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
 import { isIdlePlayback } from "../lib/tauri";
@@ -22,24 +22,14 @@ interface NowPlayingDockProps {
   onOpenLyricsSearch?: () => void;
 }
 
-function AppleMusicIcon({ isLight }: { isLight: boolean }) {
+function DockMusicIcon({ isLight }: { isLight: boolean }) {
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
+    <Music2
       aria-hidden="true"
       className={`h-3.5 w-3.5 ${
-        isLight ? "text-rose-600/85" : "text-rose-400/85"
+        isLight ? "text-zinc-700" : "text-[#C9A96A]"
       }`}
-    >
-      <path
-        d="M9 17.5a2.5 2.5 0 1 1-1.8-2.4V7.2l10-2.2v9.5a2.5 2.5 0 1 1-1.8-2.4V8.3l-6.4 1.4v7.8Z"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
+    />
   );
 }
 
@@ -85,8 +75,8 @@ export function NowPlayingDock({
       <div
         className={`flex w-full max-w-xl items-center gap-3 rounded-2xl border px-3.5 py-2.5 shadow-xl backdrop-blur-xl transition-colors ${
           isLight
-            ? "border-black/[0.08] bg-[#faf8f3]/80 text-zinc-900 shadow-black/10"
-            : "border-white/[0.08] bg-[#0a0b10]/72 text-zinc-100 shadow-black/60"
+            ? "border-black/[0.08] bg-[#faf8f3]/85 text-zinc-900 shadow-black/10"
+            : "border-[#F2EDE4]/[0.1] bg-[#0A0A0B]/82 text-[#F2EDE4] shadow-black/70"
         }`}
       >
         <div className="min-w-0 flex-1">
@@ -168,11 +158,11 @@ export function NowPlayingDock({
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  title="Apple Music — Settings (S)"
-                  aria-label="Apple Music — Settings (S)"
+                  title="Playback Source & Settings (S)"
+                  aria-label="Playback Source & Settings (S)"
                   className={iconBtn}
                 >
-                  <AppleMusicIcon isLight={isLight} />
+                  <DockMusicIcon isLight={isLight} />
                 </button>
               )}
 
@@ -206,7 +196,7 @@ export function NowPlayingDock({
             >
               <div
                 className={`h-full rounded-full transition-[width] duration-150 ${
-                  isLight ? "bg-zinc-900/80" : "bg-white/85"
+                  isLight ? "bg-zinc-900/80" : "bg-[#C9A96A]"
                 }`}
                 style={{ width: `${progressPct}%` }}
               />

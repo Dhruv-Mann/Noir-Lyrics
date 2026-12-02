@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <radialGradient id="noirBg" cx="35%" cy="28%" r="82%">
+      <stop offset="0%" stop-color="#171618" />
+      <stop offset="55%" stop-color="#0D0D0F" />
+      <stop offset="100%" stop-color="#0A0A0B" />
+    </radialGradient>
+    <linearGradient id="goldPulse" x1="280" y1="280" x2="744" y2="744" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFC186" />
+      <stop offset="50%" stop-color="#C9A96A" />
+      <stop offset="100%" stop-color="#9E7E43" />
+    </linearGradient>
+    <linearGradient id="ivoryStroke" x1="216" y1="220" x2="808" y2="804" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6F2E9" />
+      <stop offset="100%" stop-color="#DFD7C8" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded obsidian tile -->
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#noirBg)" />
+  <rect x="44" y="44" width="936" height="936" rx="204" stroke="#C9A96A" stroke-opacity="0.28" stroke-width="5" />
+
+  <!-- Subtle lyrical measure hairlines -->
+  <rect x="216" y="168" width="172" height="18" rx="9" fill="#F2EDE4" fill-opacity="0.20" />
+  <rect x="636" y="838" width="172" height="18" rx="9" fill="#C9A96A" fill-opacity="0.34" />
+
+  <!-- Champagne gold waveform diagonal cleanly recessed behind stems -->
+  <path
+    d="M300 310 L432 468 L512 384 L592 640 L672 556 L724 714"
+    stroke="url(#goldPulse)"
+    stroke-width="96"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Crisp geometric 'N' stems (#F2EDE4) -->
+  <rect x="216" y="236" width="132" height="552" rx="30" fill="url(#ivoryStroke)" />
+  <rect x="676" y="236" width="132" height="552" rx="30" fill="url(#ivoryStroke)" />
+</svg>
