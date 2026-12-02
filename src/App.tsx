@@ -1,10 +1,12 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { Disc3, Music2, RefreshCw, Search, Sparkles } from "lucide-react";
+import { Disc3, HelpCircle, Music2, RefreshCw, Search, Sparkles, WifiOff } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
+import { AboutModal } from "./components/AboutModal";
 import { DesktopContextMenu } from "./components/DesktopContextMenu";
 import { DynamicBackdrop } from "./components/DynamicBackdrop";
 import { LyricsSearchModal } from "./components/LyricsSearchModal";
 import { NowPlayingDock } from "./components/NowPlayingDock";
+import { OnboardingModal } from "./components/OnboardingModal";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TitleBar } from "./components/TitleBar";
 import { useNoirLyricsSession } from "./hooks/useNoirLyricsSession";
@@ -84,6 +86,18 @@ export function App() {
     null
   );
   const [lyricsSearchOpen, setLyricsSearchOpen] = useState(false);
+  const [onboardingForceOpen, setOnboardingForceOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+
+  const showOnboarding =
+    onboardingForceOpen || (appReady && !settings.onboardingCompleted);
+
+  const finishOnboarding = () => {
+    setOnboardingForceOpen(false);
+    if (!settings.onboardingCompleted) {
+      updateSettings({ onboardingCompleted: true });
+    }
+  };
 
   const isLight = resolvedTheme === "light";
   const idleTrack = isIdlePlayback(playback);
@@ -138,16 +152,9 @@ export function App() {
       return (
         <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center">
           <div
-            className="mb-6 flex h-16 w-16 items-center justify-center rounded-full border"
-            style={{
-              borderColor: rgbToCss(palette.accent, 0.3),
-              background: `radial-gradient(circle, ${rgbToCss(
-                palette.accent,
-                0.18
-              )}, transparent 70%)`,
-            }}
+            className="mb-6 flex h-16 w-16 items-center justify-center rounded-2xl border border-[#C9A96A]/35 bg-[#C9A96A]/10 text-[#C9A96A]"
           >
-            <Music2 className="h-7 w-7 opacity-80" />
+            <Music2 className="h-7 w-7" />
           </div>
 
           <h1 className="font-display text-3xl font-semibold tracking-tight sm:text-5xl">
@@ -155,14 +162,29 @@ export function App() {
           </h1>
           <p
             className={`mt-3 max-w-md text-sm leading-relaxed ${
-              isLight ? "text-zinc-600" : "text-zinc-400"
+              isLight ? "text-zinc-600" : "text-[#F2EDE4]/70"
             }`}
           >
-            {playback.statusMessage ||
-              "Play a song in Apple Music to visualize lyrics."}
+            Open Apple Music for Windows and press Play on any song. Noir-Lyrics
+            syncs automatically — zero login required.
+          </p>
+          <p
+            className={`mt-2 max-w-md text-[11px] ${
+              isLight ? "text-zinc-500" : "text-[#F2EDE4]/45"
+            }`}
+          >
+            Works with Apple Music for Windows. Not affiliated with or endorsed by Apple Inc.
           </p>
 
           <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setOnboardingForceOpen(true)}
+              className="flex items-center gap-2 rounded-full border border-[#F2EDE4]/18 px-4 py-2.5 text-xs font-semibold uppercase tracking-[0.14em] transition hover:border-[#C9A96A]/55 hover:text-[#C9A96A]"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              Show Guide
+            </button>
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
@@ -295,20 +317,34 @@ export function App() {
       );
     }
 
+    const isOfflineError = lyrics?.status === "error";
+    const isPausedEmpty = !playback.isPlaying && !lyrics;
+
     return (
       <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center">
-        <span className="text-[11px] font-semibold uppercase tracking-[0.24em] opacity-50">
-          {lyrics?.status === "error"
-            ? "Lyrics Unavailable"
-            : "No Synced Lyrics Found"}
-        </span>
+        <div className="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.24em] text-[#C9A96A]">
+          {isOfflineError && <WifiOff className="h-3.5 w-3.5" />}
+          <span>
+            {isOfflineError
+              ? "Offline or Catalog Unreachable"
+              : isPausedEmpty
+              ? "Playback Paused in Apple Music"
+              : "No Synced Lyrics Found"}
+          </span>
+        </div>
         <h2 className="font-display mt-2 max-w-xl text-3xl font-semibold sm:text-5xl">
           {playback.title}
         </h2>
-        <p className="mt-1.5 text-sm opacity-60">{playback.artist}</p>
-        {lyrics?.message && (
-          <p className="mt-3 max-w-md text-xs opacity-50">{lyrics.message}</p>
-        )}
+        <p className="mt-1.5 text-sm opacity-65">{playback.artist}</p>
+        <p className="mt-3 max-w-md text-xs leading-relaxed opacity-60">
+          {isOfflineError
+            ? lyrics?.message ||
+              "Check your internet connection or firewall — Noir-Lyrics retries automatically when online."
+            : isPausedEmpty
+            ? "Press Play in Apple Music for Windows to resume synchronized playback, or search manually below."
+            : lyrics?.message ||
+              "Automatic lookup found no timed lyrics for this release. Use Search Lyrics with a simpler title."}
+        </p>
 
         <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
           <button
@@ -322,14 +358,14 @@ export function App() {
           <button
             type="button"
             onClick={retryLyrics}
-            className="flex items-center gap-1.5 rounded-full border border-current/15 px-4 py-2 text-xs font-medium opacity-80 transition hover:opacity-100"
+            className="flex items-center gap-1.5 rounded-full border border-current/15 px-4 py-2 text-xs font-medium opacity-85 transition hover:border-[#C9A96A]/50 hover:opacity-100"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${
                 lyricsLoading && !effectiveReducedMotion ? "animate-spin" : ""
               }`}
             />
-            {lyricsLoading ? "Reconnecting…" : "Retry Multi-Source"}
+            {lyricsLoading ? "Reconnecting…" : "Retry Lookup"}
           </button>
         </div>
       </div>
@@ -445,7 +481,23 @@ export function App() {
         onClearCache={clearAppCache}
         onResetAppData={resetAllAppData}
         onExportSyncTrace={exportSyncTraceLog}
+        onShowGuide={() => {
+          setSettingsOpen(false);
+          setOnboardingForceOpen(true);
+        }}
+        onOpenAbout={() => {
+          setSettingsOpen(false);
+          setAboutOpen(true);
+        }}
       />
+
+      <OnboardingModal
+        open={showOnboarding}
+        onComplete={finishOnboarding}
+        onDismiss={finishOnboarding}
+      />
+
+      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
     </div>
   );
 }

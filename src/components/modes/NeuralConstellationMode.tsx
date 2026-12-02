@@ -2226,24 +2226,27 @@ function NeuralFallbackStage({
   const prev = latestIdx > 0 ? nodes[latestIdx - 1] : null;
 
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center bg-black px-6 text-center">
+    <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#0A0A0B] px-6 text-center">
+      <div className="mb-6 rounded-full border border-[#C9A96A]/30 bg-[#C9A96A]/10 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-[#C9A96A]">
+        2D Fallback Active · 3D WebGL Context Recovering
+      </div>
       {prev && (
-        <span className="mb-3 text-xl font-normal tracking-wide text-purple-200/35">
+        <span className="mb-3 text-xl font-normal tracking-wide text-[#F2EDE4]/40">
           {prev.text}
         </span>
       )}
       {current ? (
         <span
-          className="text-[2.5rem] font-medium tracking-tight text-white sm:text-[4.125rem]"
+          className="text-[2.5rem] font-medium tracking-tight text-[#F2EDE4] sm:text-[4.125rem]"
           style={{
             textShadow:
-              "0 0 28px rgba(192, 132, 252, 0.75), 0 0 60px rgba(126, 34, 206, 0.45)",
+              "0 0 28px rgba(201, 169, 106, 0.55), 0 0 60px rgba(201, 169, 106, 0.25)",
           }}
         >
           {current.text}
         </span>
       ) : (
-        <span className="h-2 w-2 animate-pulse rounded-full bg-purple-400/50" />
+        <span className="h-2 w-2 animate-pulse rounded-full bg-[#C9A96A]/60" />
       )}
     </div>
   );

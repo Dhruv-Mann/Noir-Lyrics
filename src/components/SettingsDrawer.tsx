@@ -3,11 +3,13 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   Database,
   FileDown,
+  HelpCircle,
   Info,
   Keyboard,
   Monitor,
   Moon,
   RotateCcw,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -44,6 +46,8 @@ interface SettingsDrawerProps {
   onClearCache?: () => Promise<void>;
   onResetAppData?: () => Promise<void>;
   onExportSyncTrace?: () => Promise<string>;
+  onShowGuide?: () => void;
+  onOpenAbout?: () => void;
 }
 
 const SHORTCUTS = [
@@ -72,6 +76,8 @@ export function SettingsDrawer({
   onClearCache,
   onResetAppData,
   onExportSyncTrace,
+  onShowGuide,
+  onOpenAbout,
 }: SettingsDrawerProps) {
   const [traceNotice, setTraceNotice] = useState<string | null>(null);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
@@ -720,6 +726,39 @@ export function SettingsDrawer({
                     </li>
                   )}
                 </ul>
+
+                {(onShowGuide || onOpenAbout) && (
+                  <div className="flex flex-wrap items-center gap-2 pt-2">
+                    {onShowGuide && (
+                      <button
+                        type="button"
+                        onClick={onShowGuide}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                          isLight
+                            ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
+                            : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
+                        }`}
+                      >
+                        <HelpCircle className="h-3.5 w-3.5 text-[#C9A96A]" />
+                        Show Guide
+                      </button>
+                    )}
+                    {onOpenAbout && (
+                      <button
+                        type="button"
+                        onClick={onOpenAbout}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                          isLight
+                            ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
+                            : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
+                        }`}
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-[#C9A96A]" />
+                        About &amp; Privacy
+                      </button>
+                    )}
+                  </div>
+                )}
               </section>
             </div>
           </motion.aside>
