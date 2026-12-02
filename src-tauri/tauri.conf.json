@@ -25,7 +25,7 @@
         "shadow": true,
         "alwaysOnTop": false,
         "fullscreen": false,
-        "visible": true,
+        "visible": false,
         "backgroundColor": "#0A0A0B"
       }
     ],

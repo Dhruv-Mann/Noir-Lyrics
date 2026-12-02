@@ -8,14 +8,14 @@ mod storage;
 
 use models::{
     unix_timestamp_ms, AppSettings, LyricsCandidate, LyricsResult, PlatformCapabilities,
-    PlaybackPlayState, PlaybackSource, PlaybackState,
+    PlaybackPlayState, PlaybackSource, PlaybackState, WindowGeometry,
 };
 use reqwest::Client;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use storage::Storage;
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WindowEvent};
 
 const SESSION_DROPOUT_GRACE_MS: u128 = 1500;
 
@@ -37,6 +37,8 @@ pub struct AppState {
     http: OnceLock<Client>,
     pub app_data_dir: PathBuf,
     pub last_external: Mutex<Option<LastExternalPlayback>>,
+    pub started_at: Instant,
+    pub window_shown: Mutex<bool>,
 }
 
 impl AppState {
@@ -169,6 +171,34 @@ async fn export_sync_trace(state: State<'_, AppState>) -> Result<String, String>
     std::fs::write(&path, csv)
         .map_err(|e| format!("Failed to write sync-trace.csv: {e}"))?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn mark_window_ready(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    frontend_ready_ms: Option<u64>,
+) -> Result<u64, String> {
+    let elapsed_ms = state.started_at.elapsed().as_millis() as u64;
+    let first_show = state
+        .window_shown
+        .lock()
+        .map(|mut g| {
+            let prev = *g;
+            *g = true;
+            !prev
+        })
+        .unwrap_or(false);
+
+    if first_show {
+        let _ = window.show();
+        let _ = window.set_focus();
+        eprintln!(
+            "[NoirLyrics][PERF] Cold start first-frame window visible in {}ms (frontend={:?}ms)",
+            elapsed_ms, frontend_ready_ms
+        );
+    }
+    Ok(elapsed_ms)
 }
 
 #[tauri::command]
@@ -333,11 +363,87 @@ fn current_install_stamp() -> String {
     format!("{build_stamp}:{exe_size}:{exe_mtime_nanos}")
 }
 
+/// Validates that saved physical window geometry intersects a live monitor by at least 160x100px
+/// so disconnected secondary monitors or DPI changes never strand the window off-screen.
+fn validate_window_geometry_for_monitors(
+    geom: &WindowGeometry,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    if geom.width < 640 || geom.height < 360 || geom.width > 12_000 || geom.height > 8_000 {
+        return false;
+    }
+    if monitors.is_empty() {
+        return false;
+    }
+    let gx1 = geom.x;
+    let gy1 = geom.y;
+    let gx2 = geom.x.saturating_add(geom.width as i32);
+    let gy2 = geom.y.saturating_add(geom.height as i32);
+
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        let mx2 = mx.saturating_add(mw as i32);
+        let my2 = my.saturating_add(mh as i32);
+        let overlap_w = gx2.min(mx2).saturating_sub(gx1.max(mx));
+        let overlap_h = gy2.min(my2).saturating_sub(gy1.max(my));
+        overlap_w >= 160 && overlap_h >= 100
+    })
+}
+
+fn persist_current_window_geometry(win: &tauri::WebviewWindow) {
+    let state = win.state::<AppState>();
+    let in_compact = state
+        .settings
+        .read()
+        .map(|g| g.compact_mode)
+        .unwrap_or(false);
+    if in_compact {
+        return;
+    }
+    if win.is_minimized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    let maximized = win.is_maximized().unwrap_or(false);
+    if maximized {
+        if let Ok(Some(mut existing)) = state.storage.load_window_geometry() {
+            existing.maximized = true;
+            let _ = state.storage.save_window_geometry(&existing);
+        } else {
+            let _ = state.storage.save_window_geometry(&WindowGeometry {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                maximized: true,
+            });
+        }
+        return;
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+        if size.width >= 640 && size.height >= 360 {
+            let _ = state.storage.save_window_geometry(&WindowGeometry {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            });
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let started_at = Instant::now();
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             let app_data_dir = app
                 .path()
                 .app_data_dir()
@@ -352,6 +458,7 @@ pub fn run() {
                 );
             }
             let initial_settings = storage.load_settings()?;
+            let saved_geom = storage.load_window_geometry().ok().flatten();
 
             app.manage(AppState {
                 storage,
@@ -359,7 +466,63 @@ pub fn run() {
                 http: OnceLock::new(),
                 app_data_dir,
                 last_external: Mutex::new(None),
+                started_at,
+                window_shown: Mutex::new(false),
             });
+
+            if let Some(win) = app.get_webview_window("main") {
+                if let Some(geom) = saved_geom {
+                    let monitor_rects: Vec<(i32, i32, u32, u32)> = win
+                        .available_monitors()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| {
+                            let p = m.position();
+                            let s = m.size();
+                            (p.x, p.y, s.width, s.height)
+                        })
+                        .collect();
+                    if validate_window_geometry_for_monitors(&geom, &monitor_rects) {
+                        let _ = win.set_size(Size::Physical(PhysicalSize::new(
+                            geom.width,
+                            geom.height,
+                        )));
+                        let _ = win.set_position(Position::Physical(PhysicalPosition::new(
+                            geom.x, geom.y,
+                        )));
+                        if geom.maximized {
+                            let _ = win.maximize();
+                        }
+                    } else {
+                        let _ = win.center();
+                    }
+                } else {
+                    let _ = win.center();
+                }
+
+                // Safety reveal fallback after 1.5s if frontend first-frame ping is delayed.
+                let win_fallback = win.clone();
+                let handle_fallback = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("noir-lyrics-show-fallback".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let state = handle_fallback.state::<AppState>();
+                        let already_shown = state
+                            .window_shown
+                            .lock()
+                            .map(|mut g| {
+                                let prev = *g;
+                                *g = true;
+                                prev
+                            })
+                            .unwrap_or(false);
+                        if !already_shown {
+                            let _ = win_fallback.show();
+                        }
+                    })
+                    .ok();
+            }
 
             let app_emit = app.handle().clone();
             let last_idle_emitted = Arc::new(Mutex::new(false));
@@ -401,6 +564,16 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::CloseRequested { .. }
+            ) {
+                if let Some(webwin) = window.app_handle().get_webview_window(window.label()) {
+                    persist_current_window_geometry(&webwin);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_playback_state,
             fetch_lyrics,
@@ -411,8 +584,41 @@ pub fn run() {
             get_track_offset,
             save_track_offset,
             export_sync_trace,
+            mark_window_ready,
             get_platform_capabilities,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noir-Lyrics Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_window_geometry_for_monitors;
+    use crate::models::WindowGeometry;
+
+    #[test]
+    fn validates_saved_window_geometry_against_monitors() {
+        let monitors = vec![(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        assert!(validate_window_geometry_for_monitors(
+            &WindowGeometry {
+                x: 100,
+                y: 100,
+                width: 1280,
+                height: 720,
+                maximized: false,
+            },
+            &monitors
+        ));
+        // Disconnected third monitor at x = -2560 -> must reject so startup re-centers cleanly!
+        assert!(!validate_window_geometry_for_monitors(
+            &WindowGeometry {
+                x: -2560,
+                y: 0,
+                width: 1280,
+                height: 720,
+                maximized: false,
+            },
+            &monitors
+        ));
+    }
 }

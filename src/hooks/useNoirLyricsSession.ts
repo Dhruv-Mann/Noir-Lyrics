@@ -25,6 +25,7 @@ import {
   listenSystemThemeChanged,
   listenWindowFocusChanged,
   listenWindowResized,
+  markWindowReady,
   saveSettings,
   saveTrackOffset,
   setWindowAlwaysOnTop,
@@ -51,6 +52,7 @@ const PREVIEW_POLL_INTERVAL_MS = 1000;
 const UI_PROGRESS_TICK_MS = 100;
 
 export interface NoirLyricsSession {
+  appReady: boolean;
   playback: PlaybackState;
   positionMs: number;
   syncedPositionMs: number;
@@ -106,6 +108,7 @@ const INITIAL_PLAYBACK: PlaybackState = {
 };
 
 export function useNoirLyricsSession(): NoirLyricsSession {
+  const [appReady, setAppReady] = useState<boolean>(false);
   const [playback, setPlayback] = useState<PlaybackState>(INITIAL_PLAYBACK);
   const [positionMs, setPositionMs] = useState<number>(0);
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
@@ -467,19 +470,25 @@ export function useNoirLyricsSession(): NoirLyricsSession {
         setCapabilities(caps);
         setOsTheme(initialOsTheme);
         setIsMaximized(initialMax);
-        setIsFullscreen(inTauri ? true : initialFullscreen);
+        setIsFullscreen(initialFullscreen);
         const mySeq = ++pollSeqRef.current;
         applyPlaybackState(initialPlayback, true, undefined, mySeq);
 
         if (startupSettings.alwaysOnTop) {
           void setWindowAlwaysOnTop(true);
         }
-        if (inTauri) {
-          if (!initialFullscreen) {
-            void setWindowFullscreen(true);
-          }
-        } else if (startupSettings.compactMode) {
+        if (!inTauri && startupSettings.compactMode) {
           void setWindowSize(460, 280);
+        }
+        setAppReady(true);
+        if (inTauri && typeof window !== "undefined") {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const ms = Math.round(performance.now());
+              (window as unknown as Record<string, unknown>).__NOIR_STARTUP_MS__ = ms;
+              void markWindowReady(ms).catch(() => {});
+            });
+          });
         }
 
         // Permanent Rust push-event stream (stays synced while minimized, unfocused, or resizing)
@@ -510,6 +519,10 @@ export function useNoirLyricsSession(): NoirLyricsSession {
         });
       } catch (err) {
         console.warn("Initialization error:", err);
+        setAppReady(true);
+        if (isTauriRuntime()) {
+          void markWindowReady().catch(() => {});
+        }
       }
     }
     void init();
@@ -1021,6 +1034,7 @@ export function useNoirLyricsSession(): NoirLyricsSession {
 
   return useMemo(
     () => ({
+      appReady,
       playback,
       positionMs,
       syncedPositionMs,
@@ -1058,6 +1072,7 @@ export function useNoirLyricsSession(): NoirLyricsSession {
       wakeChrome,
     }),
     [
+      appReady,
       playback,
       positionMs,
       syncedPositionMs,

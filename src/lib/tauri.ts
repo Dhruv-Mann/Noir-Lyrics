@@ -517,6 +517,15 @@ export async function exportSyncTrace(): Promise<string> {
   return invoke<string>("export_sync_trace");
 }
 
+export async function markWindowReady(frontendReadyMs?: number): Promise<number> {
+  if (!isTauriRuntime()) {
+    return frontendReadyMs ?? 0;
+  }
+  return invoke<number>("mark_window_ready", {
+    frontendReadyMs: frontendReadyMs ?? null,
+  });
+}
+
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
   if (!isTauriRuntime()) {
     return {

@@ -41,6 +41,7 @@ function StageLoadingFallback({
 export function App() {
   const session = useNoirLyricsSession();
   const {
+    appReady,
     playback,
     positionMs,
     syncedPositionMs,
@@ -374,7 +375,16 @@ export function App() {
         <div className="sr-only" aria-live="polite" aria-atomic="true">
           {activeLineText}
         </div>
-        {renderMainStage()}
+        {!appReady ? (
+          <div className="flex h-full w-full flex-col items-center justify-center bg-[#0A0A0B] px-6 text-center">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.34em] text-[#C9A96A]">
+              Noir-Lyrics
+            </span>
+            <div className="mt-3 h-px w-14 bg-gradient-to-r from-transparent via-[#C9A96A]/70 to-transparent" />
+          </div>
+        ) : (
+          renderMainStage()
+        )}
       </main>
 
       <NowPlayingDock

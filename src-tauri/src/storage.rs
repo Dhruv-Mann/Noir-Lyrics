@@ -1,4 +1,4 @@
-use crate::models::{unix_timestamp_secs, AppSettings, LyricsResult};
+use crate::models::{unix_timestamp_secs, AppSettings, LyricsResult, WindowGeometry};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -212,6 +212,40 @@ impl Storage {
             [],
         );
         Ok(clamped)
+    }
+
+    /// Loads previously saved window geometry from `app_meta`.
+    pub fn load_window_geometry(&self) -> Result<Option<WindowGeometry>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'window_geometry'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to query window_geometry: {e}"))?;
+        Ok(raw.and_then(|json| serde_json::from_str::<WindowGeometry>(&json).ok()))
+    }
+
+    /// Saves validated window geometry to `app_meta`.
+    pub fn save_window_geometry(&self, geom: &WindowGeometry) -> Result<(), String> {
+        let json = serde_json::to_string(geom)
+            .map_err(|e| format!("Failed to serialize window_geometry: {e}"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('window_geometry', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )
+        .map_err(|e| format!("Failed to save window_geometry: {e}"))?;
+        Ok(())
     }
 
     /// Compares `stamp` against the persisted executable build/install stamp and clears stale

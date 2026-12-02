@@ -221,6 +221,17 @@ impl Default for AppSettings {
     }
 }
 
+/// Persisted window geometry (physical pixels) validated against live monitors on startup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
 /// Runtime platform capabilities and known limitations reported to the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
