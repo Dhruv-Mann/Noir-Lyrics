@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const VERSE_USER_AGENT: &str = "VERSE/0.1.0 (https://github.com/Dhruv-Mann/Noir-Lyrics)";
+const NOIR_LYRICS_USER_AGENT: &str = "Noir-Lyrics/1.0.0 (https://github.com/Dhruv-Mann/Noir-Lyrics)";
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
 const KARALYR_GET_URL: &str = "https://karalyr.com/api/get";
@@ -195,7 +195,7 @@ pub async fn fetch_lyrics(
                 return cached;
             }
             eprintln!(
-                "[VERSE][LYRICS] Cached lyrics for '{}' failed duration check (track={:?}ms, end={}ms); re-fetching",
+                "[NoirLyrics][LYRICS] Cached lyrics for '{}' failed duration check (track={:?}ms, end={}ms); re-fetching",
                 raw_title,
                 duration_ms,
                 cached.synced_lines.last().map(|l| l.end_ms).unwrap_or(0),
@@ -681,7 +681,7 @@ async fn query_lyricsplus(
             let result = async {
                 let resp = http
                     .get(mirror_url)
-                    .header("User-Agent", VERSE_USER_AGENT)
+                    .header("User-Agent", NOIR_LYRICS_USER_AGENT)
                     .timeout(Duration::from_millis(3500))
                     .query(params.as_ref())
                     .send()
@@ -926,7 +926,7 @@ async fn query_karalyr(
 
     let resp = http
         .get(KARALYR_GET_URL)
-        .header("User-Agent", VERSE_USER_AGENT)
+        .header("User-Agent", NOIR_LYRICS_USER_AGENT)
         .timeout(Duration::from_secs(5))
         .query(&params)
         .send()
@@ -977,7 +977,7 @@ async fn query_lrclib(
 
     if let Ok(resp) = http
         .get(LRCLIB_GET_URL)
-        .header("User-Agent", VERSE_USER_AGENT)
+        .header("User-Agent", NOIR_LYRICS_USER_AGENT)
         .timeout(Duration::from_millis(4500))
         .query(&get_params)
         .send()
@@ -1062,7 +1062,7 @@ async fn run_lrclib_search(
 ) -> Option<LyricsResult> {
     let resp = http
         .get(LRCLIB_SEARCH_URL)
-        .header("User-Agent", VERSE_USER_AGENT)
+        .header("User-Agent", NOIR_LYRICS_USER_AGENT)
         .timeout(Duration::from_secs(6))
         .query(params)
         .send()
@@ -1193,7 +1193,7 @@ async fn search_lrclib_candidates(
 ) -> Result<Vec<LyricsCandidate>, String> {
     let resp = http
         .get(LRCLIB_SEARCH_URL)
-        .header("User-Agent", VERSE_USER_AGENT)
+        .header("User-Agent", NOIR_LYRICS_USER_AGENT)
         .timeout(Duration::from_secs(7))
         .query(&[("q", query)])
         .send()
@@ -1319,7 +1319,7 @@ async fn search_netease_candidates(
 ) -> Result<Vec<LyricsCandidate>, String> {
     let resp = http
         .post(NETEASE_SEARCH_URL)
-        .header("User-Agent", VERSE_USER_AGENT)
+        .header("User-Agent", NOIR_LYRICS_USER_AGENT)
         .header("Referer", "https://music.163.com/")
         .form(&[("s", query), ("type", "1"), ("limit", "5"), ("offset", "0")])
         .timeout(Duration::from_secs(6))
@@ -1376,7 +1376,7 @@ async fn search_netease_candidates(
 async fn fetch_netease_lyric_by_id(http: &Client, song_id: u64) -> Option<String> {
     let resp = http
         .get(NETEASE_LYRIC_URL)
-        .header("User-Agent", VERSE_USER_AGENT)
+        .header("User-Agent", NOIR_LYRICS_USER_AGENT)
         .header("Referer", "https://music.163.com/")
         .query(&[
             ("id", song_id.to_string()),

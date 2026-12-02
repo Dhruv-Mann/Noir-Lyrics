@@ -1,4 +1,4 @@
-import type { ColorPalette, ResolvedTheme, VisualMode } from "../types/verse";
+import type { ColorPalette, ResolvedTheme, VisualMode } from "../types/noirLyrics";
 
 interface DynamicBackdropProps {
   artworkUrl?: string | null;

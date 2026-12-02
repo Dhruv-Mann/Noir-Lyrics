@@ -19,7 +19,7 @@ import {
   startWindowDragging,
   toggleMaximizeWindow,
 } from "../lib/tauri";
-import type { ResolvedTheme, VisualMode } from "../types/verse";
+import type { ResolvedTheme, VisualMode } from "../types/noirLyrics";
 
 interface TitleBarProps {
   visualMode: VisualMode;
@@ -151,7 +151,7 @@ export function TitleBar({
             <div
               role="dialog"
               aria-label="Visual Stage Selector"
-              className={`verse-scroll fixed left-1/2 top-13 z-50 max-h-[calc(100vh-76px)] w-56 -translate-x-1/2 overflow-y-auto rounded-2xl border p-1.5 shadow-2xl backdrop-blur-2xl ${
+              className={`noir-scroll fixed left-1/2 top-13 z-50 max-h-[calc(100vh-76px)] w-56 -translate-x-1/2 overflow-y-auto rounded-2xl border p-1.5 shadow-2xl backdrop-blur-2xl ${
                 isLight
                   ? "border-black/10 bg-[#faf7f0]/95 text-zinc-900 shadow-black/15"
                   : "border-white/12 bg-[#0b0d14]/94 text-zinc-100 shadow-black/80"

@@ -18,7 +18,7 @@ import type {
   PlaybackState,
   PlatformCapabilities,
   ResolvedTheme,
-} from "../types/verse";
+} from "../types/noirLyrics";
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -94,7 +94,7 @@ export function SettingsDrawer({
           <motion.aside
             role="dialog"
             aria-modal="true"
-            aria-label="VERSE Studio Settings"
+            aria-label="Noir-Lyrics Settings"
             initial={{ x: "100%" }}
             animate={{ x: 0 }}
             exit={{ x: "100%" }}
@@ -104,7 +104,7 @@ export function SettingsDrawer({
             <div className="flex items-center justify-between border-b border-current/10 px-5 py-4">
               <div>
                 <h2 className="font-display text-xl font-semibold tracking-wide">
-                  VERSE Studio
+                  Noir-Lyrics
                 </h2>
                 <p className={`text-xs ${mutedText}`}>
                   Visual stage, playback source &amp; typography
@@ -120,7 +120,7 @@ export function SettingsDrawer({
               </button>
             </div>
 
-            <div className="verse-scroll flex-1 space-y-5 overflow-y-auto px-5 py-5 text-sm">
+            <div className="noir-scroll flex-1 space-y-5 overflow-y-auto px-5 py-5 text-sm">
               {/* Theme & Visual Mode */}
               <section className={`space-y-3 rounded-2xl border p-4 ${cardStyle}`}>
                 <div className="flex items-center justify-between">
@@ -498,9 +498,10 @@ export function SettingsDrawer({
                 </div>
 
                 <p className={`text-[11px] leading-relaxed ${mutedText}`}>
-                  VERSE connects automatically to Apple Music via Windows Media
-                  Session + Hardware WASAPI audio gate with a symmetric median-slew
-                  clock and per-song SQLite offsets ({"["} / {"]"}).
+                  Noir-Lyrics reads live Apple Music playback via Windows Media
+                  Session and WASAPI hardware audio metering — zero account sign-in
+                  needed. Works with Apple Music for Windows. Not affiliated with or
+                  endorsed by Apple Inc.
                 </p>
 
                 {onExportSyncTrace && (
@@ -566,8 +567,8 @@ export function SettingsDrawer({
                 </div>
                 <ul className={`space-y-1.5 text-[11px] leading-relaxed ${mutedText}`}>
                   {(capabilities?.limitations ?? [
-                    "Some media players report Windows GSMTC position lazily; VERSE interpolates smoothly locally.",
-                    "Lyrics are queried from LRCLIB and cached locally in SQLite.",
+                    "Works with Apple Music for Windows. Not affiliated with or endorsed by Apple Inc.",
+                    "Lyrics are queried from public catalogs and cached locally in SQLite.",
                   ]).map((note, idx) => (
                     <li key={idx}>• {note}</li>
                   ))}

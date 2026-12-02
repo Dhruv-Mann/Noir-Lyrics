@@ -1,7 +1,10 @@
 {
-  "name": "verse",
+  "name": "noir-lyrics",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "Noir-Lyrics — Cinematic 3D word-synced lyrics desktop companion for Apple Music on Windows",
+  "author": "Noir-Lyrics Contributors",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",

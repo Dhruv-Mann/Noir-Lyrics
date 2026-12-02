@@ -1,4 +1,4 @@
-import type { ColorPalette } from "../types/verse";
+import type { ColorPalette } from "../types/noirLyrics";
 
 const FALLBACK_PALETTES: ColorPalette[] = [
   {

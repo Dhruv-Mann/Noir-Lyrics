@@ -1,4 +1,4 @@
-import type { LyricLine, LyricWord, PlaybackClock } from "../types/verse";
+import type { LyricLine, LyricWord, PlaybackClock } from "../types/noirLyrics";
 
 /**
  * Samples the continuous monotonic audio playback clock (in ms) without Date.now() or React render lag.

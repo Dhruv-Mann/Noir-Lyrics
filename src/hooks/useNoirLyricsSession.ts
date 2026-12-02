@@ -43,14 +43,14 @@ import type {
   ResolvedTheme,
   ThemeMode,
   VisualMode,
-} from "../types/verse";
+} from "../types/noirLyrics";
 
 const IDLE_TIMEOUT_MS = 3200;
 const BACKUP_POLL_INTERVAL_MS = 2000;
 const PREVIEW_POLL_INTERVAL_MS = 1000;
 const UI_PROGRESS_TICK_MS = 100;
 
-export interface VerseSession {
+export interface NoirLyricsSession {
   playback: PlaybackState;
   positionMs: number;
   syncedPositionMs: number;
@@ -105,7 +105,7 @@ const INITIAL_PLAYBACK: PlaybackState = {
   statusMessage: null,
 };
 
-export function useVerseSession(): VerseSession {
+export function useNoirLyricsSession(): NoirLyricsSession {
   const [playback, setPlayback] = useState<PlaybackState>(INITIAL_PLAYBACK);
   const [positionMs, setPositionMs] = useState<number>(0);
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
@@ -184,9 +184,9 @@ export function useVerseSession(): VerseSession {
 
   useEffect(() => {
     const root = document.documentElement;
-    root.style.setProperty("--verse-dominant-rgb", rgbTupleString(palette.dominant));
-    root.style.setProperty("--verse-accent-rgb", rgbTupleString(palette.accent));
-    root.style.setProperty("--verse-glow-rgb", rgbTupleString(palette.glow));
+    root.style.setProperty("--noir-dominant-rgb", rgbTupleString(palette.dominant));
+    root.style.setProperty("--noir-accent-rgb", rgbTupleString(palette.accent));
+    root.style.setProperty("--noir-glow-rgb", rgbTupleString(palette.glow));
   }, [palette]);
 
   useEffect(() => {
@@ -303,7 +303,7 @@ export function useVerseSession(): VerseSession {
 
       // Update dev/verification telemetry without cluttering UI
       if (typeof window !== "undefined") {
-        (window as unknown as Record<string, unknown>).__VERSE_SYNC_TELEMETRY__ = {
+        (window as unknown as Record<string, unknown>).__NOIR_LYRICS_SYNC_TELEMETRY__ = {
           source: next.source,
           status: nextStatus,
           rttMs: Math.round(rttMs),

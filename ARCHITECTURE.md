@@ -1,7 +1,7 @@
-# VERSE — Architecture & IPC Contract
+# Noir-Lyrics — Architecture & IPC Contract
 
 ## Overview
-**VERSE** is an **Apple Music-exclusive** desktop visual lyrics companion built on **Tauri 2 (Rust)** + **React 19 / TypeScript / Tailwind CSS v4 / Framer Motion / Three.js (R3F v9)**.
+**Noir-Lyrics** is an **Apple Music-exclusive** desktop visual lyrics companion built on **Tauri 2 (Rust)** + **React 19 / TypeScript / Tailwind CSS v4 / Framer Motion / Three.js (R3F v9)**.
 
 ## Process Split
 - **Rust (`src-tauri/src/`)**: Dedicated Apple Music detection (Windows GSMTC + `AMPLibraryAgent` WASAPI `IAudioMeterInformation` hardware audio gate, macOS `Music.app`, Linux Cider/Apple Music MPRIS2), `"Artist — Album"` metadata normalizer, multi-provider lyrics engine prioritizing native Apple word-sync (LyricsPlus, Karalyr, LRCLIB, NetEase), LRC + enhanced word-level parser, and per-install versioned SQLite local cache & settings.

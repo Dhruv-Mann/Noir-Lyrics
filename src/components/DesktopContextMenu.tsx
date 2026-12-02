@@ -11,7 +11,7 @@ import {
 import { useEffect, useRef } from "react";
 import { VISUAL_MODES } from "../lib/modes";
 import { isTauriRuntime } from "../lib/tauri";
-import type { CameraAngle, ResolvedTheme, VisualMode } from "../types/verse";
+import type { CameraAngle, ResolvedTheme, VisualMode } from "../types/noirLyrics";
 
 interface DesktopContextMenuProps {
   position: { x: number; y: number } | null;
@@ -106,9 +106,9 @@ export function DesktopContextMenu({
     <div
       ref={menuRef}
       role="menu"
-      aria-label="VERSE Stage Context Menu"
+      aria-label="Noir-Lyrics Stage Context Menu"
       style={{ left, top, width: menuWidth, maxHeight }}
-      className={`verse-scroll fixed z-50 overflow-y-auto rounded-2xl border p-1.5 shadow-2xl backdrop-blur-2xl ${
+      className={`noir-scroll fixed z-50 overflow-y-auto rounded-2xl border p-1.5 shadow-2xl backdrop-blur-2xl ${
         isLight
           ? "border-black/10 bg-[#f8f5ee]/94 text-zinc-900 shadow-black/15"
           : "border-white/12 bg-[#0d1017]/92 text-zinc-100 shadow-black/70"
@@ -261,7 +261,7 @@ export function DesktopContextMenu({
       >
         <span className="flex items-center gap-2">
           <SlidersHorizontal className="h-3.5 w-3.5 opacity-75" />
-          <span>VERSE Studio Settings…</span>
+          <span>Noir-Lyrics Settings…</span>
         </span>
         <kbd className="font-time text-[10px] opacity-55">S</kbd>
       </button>

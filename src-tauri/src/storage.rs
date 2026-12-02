@@ -288,9 +288,41 @@ pub fn normalize_visual_mode(_mode: &str) -> String {
     "neural".to_string()
 }
 
-/// Resolves the database path inside the app data directory (`verse.db`).
+/// Safely migrates an older `verse.db` (inside `app_data_dir` or sibling `com.verse.lyrics` / `VERSE` folders)
+/// to `noir_lyrics.db` on first run if `noir_lyrics.db` does not exist yet. Never panics or fails startup.
+pub fn migrate_legacy_appdata_if_needed(new_app_data_dir: &Path) {
+    let target_db = db_path_in_dir(new_app_data_dir);
+    if target_db.exists() {
+        return;
+    }
+
+    let mut candidate_dbs = vec![new_app_data_dir.join("verse.db")];
+    if let Some(parent) = new_app_data_dir.parent() {
+        for legacy_dir in ["com.verse.lyrics", "VERSE", "verse"] {
+            candidate_dbs.push(parent.join(legacy_dir).join("verse.db"));
+        }
+    }
+
+    for legacy_db in candidate_dbs {
+        if legacy_db.is_file() {
+            if let Some(parent) = target_db.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&legacy_db, &target_db).is_ok() {
+                eprintln!(
+                    "[NoirLyrics][STORAGE] Migrated legacy database from {} to {}",
+                    legacy_db.display(),
+                    target_db.display()
+                );
+            }
+            break;
+        }
+    }
+}
+
+/// Resolves the database path inside the app data directory (`noir_lyrics.db`).
 pub fn db_path_in_dir(app_data_dir: &Path) -> PathBuf {
-    app_data_dir.join("verse.db")
+    app_data_dir.join("noir_lyrics.db")
 }
 
 #[cfg(test)]

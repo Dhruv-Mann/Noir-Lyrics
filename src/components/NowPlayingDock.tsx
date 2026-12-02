@@ -6,7 +6,7 @@ import type {
   LyricsResult,
   PlaybackState,
   ResolvedTheme,
-} from "../types/verse";
+} from "../types/noirLyrics";
 
 interface NowPlayingDockProps {
   playback: PlaybackState;

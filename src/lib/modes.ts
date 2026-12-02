@@ -1,4 +1,4 @@
-import type { VisualMode } from "../types/verse";
+import type { VisualMode } from "../types/noirLyrics";
 
 export interface VisualModeMeta {
   id: VisualMode;

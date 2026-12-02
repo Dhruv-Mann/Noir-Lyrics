@@ -3,7 +3,7 @@ import { Check, Loader2, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
 import { searchLyricsCandidates } from "../lib/tauri";
-import type { LyricsCandidate, PlaybackState } from "../types/verse";
+import type { LyricsCandidate, PlaybackState } from "../types/noirLyrics";
 
 interface LyricsSearchModalProps {
   open: boolean;
@@ -147,7 +147,7 @@ export function LyricsSearchModal({
               </button>
             </form>
 
-            <div className="verse-scroll flex-1 space-y-2 overflow-y-auto p-4">
+            <div className="noir-scroll flex-1 space-y-2 overflow-y-auto p-4">
               {error && (
                 <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
                   {error}

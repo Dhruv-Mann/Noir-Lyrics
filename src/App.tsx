@@ -7,7 +7,7 @@ import { LyricsSearchModal } from "./components/LyricsSearchModal";
 import { NowPlayingDock } from "./components/NowPlayingDock";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TitleBar } from "./components/TitleBar";
-import { useVerseSession } from "./hooks/useVerseSession";
+import { useNoirLyricsSession } from "./hooks/useNoirLyricsSession";
 import { rgbToCss } from "./lib/colorExtract";
 import { findActiveLineIndex } from "./lib/lyricSync";
 import { getModeMeta } from "./lib/modes";
@@ -39,7 +39,7 @@ function StageLoadingFallback({
 }
 
 export function App() {
-  const session = useVerseSession();
+  const session = useNoirLyricsSession();
   const {
     playback,
     positionMs,
@@ -184,7 +184,7 @@ export function App() {
               style={{ backgroundColor: rgbToCss(palette.glow, 0.9) }}
             />
             <span className="text-xs font-medium uppercase tracking-[0.22em] opacity-60">
-              Synchronizing Verse
+              Synchronizing Lyrics
             </span>
           </div>
           <p className="font-display text-2xl font-medium opacity-85 sm:text-4xl">
@@ -224,7 +224,7 @@ export function App() {
     if (lyrics && lyrics.status === "plain" && lyrics.plainLines.length > 0) {
       return (
         <div className="flex h-full w-full flex-col items-center justify-center px-6 sm:px-14">
-          <div className="mask-fade-soft verse-scroll h-full w-full max-w-2xl overflow-y-auto py-28 text-center">
+          <div className="mask-fade-soft noir-scroll h-full w-full max-w-2xl overflow-y-auto py-28 text-center">
             <div className="mb-6 flex flex-wrap items-center justify-center gap-2">
               <div className="inline-flex items-center gap-2 rounded-full border border-current/12 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.2em] opacity-60">
                 Plain Lyrics · Unsynced ({lyrics.sourceName})

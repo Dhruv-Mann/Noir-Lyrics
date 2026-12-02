@@ -180,8 +180,9 @@ async fn get_platform_capabilities(
         cfg!(target_os = "windows") || cfg!(target_os = "macos") || cfg!(target_os = "linux");
 
     let mut limitations = vec![
-        "VERSE is locked exclusively to Apple Music so background browser tabs or other players never steal sync focus.".to_string(),
-        "LRCLIB, LyricsPlus, Karalyr, and NetEase are queried automatically with Apple Music word-sync priority; use Search Lyrics to re-match manually.".to_string(),
+        "Works with Apple Music for Windows. Not affiliated with or endorsed by Apple Inc.".to_string(),
+        "Noir-Lyrics reads only Apple Music playback so background browser tabs or other players never steal sync focus.".to_string(),
+        "LRCLIB, LyricsPlus, Karalyr, and NetEase are queried automatically with word-sync priority; use Search Lyrics to re-match manually.".to_string(),
     ];
 
     if cfg!(target_os = "windows") {
@@ -313,7 +314,7 @@ fn idle_playback_state(
 }
 
 fn current_install_stamp() -> String {
-    let build_stamp = option_env!("VERSE_BUILD_STAMP").unwrap_or("dev");
+    let build_stamp = option_env!("NOIR_LYRICS_BUILD_STAMP").unwrap_or("dev");
     let (exe_size, exe_mtime_nanos) = std::env::current_exe()
         .ok()
         .and_then(|path| std::fs::metadata(path).ok())
@@ -341,12 +342,13 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("Failed to resolve Tauri app_data_dir: {e}"))?;
+            storage::migrate_legacy_appdata_if_needed(&app_data_dir);
             let db_path = storage::db_path_in_dir(&app_data_dir);
             let storage = Arc::new(Storage::new(db_path)?);
             let install_stamp = current_install_stamp();
             if let Ok(true) = storage.sync_install_stamp(&install_stamp) {
                 eprintln!(
-                    "[VERSE][STORAGE] New executable detected; cleared previous install lyrics cache & settings."
+                    "[NoirLyrics][STORAGE] New executable detected; cleared previous install lyrics cache & settings."
                 );
             }
             let initial_settings = storage.load_settings()?;
@@ -412,5 +414,5 @@ pub fn run() {
             get_platform_capabilities,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running VERSE Tauri application");
+        .expect("error while running Noir-Lyrics Tauri application");
 }

@@ -36,7 +36,7 @@ import type {
   LyricsResult,
   PlaybackClock,
   PlaybackState,
-} from "../../types/verse";
+} from "../../types/noirLyrics";
 
 export interface NeuralConstellationModeProps {
   playback: PlaybackState;
@@ -191,7 +191,7 @@ function buildNeuralGraph(
     }
   }
 
-  const rng = createRng(hashString(trackSeed || "verse-neural"));
+  const rng = createRng(hashString(trackSeed || "noir-lyrics-neural"));
   const phaseA = rng() * Math.PI * 2;
   const phaseB = rng() * Math.PI * 2;
 

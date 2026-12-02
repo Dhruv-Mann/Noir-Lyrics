@@ -333,7 +333,7 @@ fn resolve_timeline_position_with_meta(
                     };
                     let started_pos = base_pos.saturating_add(valid_delta);
                     eprintln!(
-                        "[VERSE][SYNC][media_windows] Audio start detected on '{track_id}': raw={raw_pos_ms}ms, wasapi={wasapi_audio_active:?}, saw_silence={next_saw_wasapi_silence}, delta={valid_delta}ms -> {started_pos}ms"
+                        "[NoirLyrics][SYNC][media_windows] Audio start detected on '{track_id}': raw={raw_pos_ms}ms, wasapi={wasapi_audio_active:?}, saw_silence={next_saw_wasapi_silence}, delta={valid_delta}ms -> {started_pos}ms"
                     );
                     next_anchor_pos = started_pos as f64;
                     started_pos
@@ -383,7 +383,7 @@ fn resolve_timeline_position_with_meta(
                 if is_fresh_nonzero_scrub {
                     let snapped = scrub_meas;
                     eprintln!(
-                        "[VERSE][SYNC][media_windows] Immediate non-zero scrub on '{track_id}': {:.0}ms -> {snapped}ms (raw {}ms -> {raw_pos_ms}ms)",
+                        "[NoirLyrics][SYNC][media_windows] Immediate non-zero scrub on '{track_id}': {:.0}ms -> {snapped}ms (raw {}ms -> {raw_pos_ms}ms)",
                         est_now, prev.raw_pos_ms
                     );
                     next_anchor_wall = now;
@@ -423,7 +423,7 @@ fn resolve_timeline_position_with_meta(
                                 };
 
                                 eprintln!(
-                                    "[VERSE][SYNC][media_windows] Confirmed seek/stall on '{track_id}': {:.0}ms -> {restart_adjusted}ms (raw {}ms -> {raw_pos_ms}ms)",
+                                    "[NoirLyrics][SYNC][media_windows] Confirmed seek/stall on '{track_id}': {:.0}ms -> {restart_adjusted}ms (raw {}ms -> {raw_pos_ms}ms)",
                                     est_now, prev.raw_pos_ms
                                 );
                                 next_resid.clear();
@@ -543,7 +543,7 @@ fn resolve_timeline_position_with_meta(
             };
 
             eprintln!(
-                "[VERSE][SYNC][media_windows] Track transition -> '{track_id}': raw={raw_pos_ms}ms, delta={winrt_delta_ms:?}ms, stale_ignored={}, awaiting_audio={}, resolved={resolved}ms",
+                "[NoirLyrics][SYNC][media_windows] Track transition -> '{track_id}': raw={raw_pos_ms}ms, delta={winrt_delta_ms:?}ms, stale_ignored={}, awaiting_audio={}, resolved={resolved}ms",
                 next_ignored_stale.is_some(),
                 next_awaiting_audio_start
             );
@@ -1072,7 +1072,7 @@ mod imp {
         F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
     {
         let _ = std::thread::Builder::new()
-            .name("verse-gsmtc-watcher".to_string())
+            .name("noir-lyrics-gsmtc-watcher".to_string())
             .spawn(move || {
                 let (tx, rx) = mpsc::sync_channel::<()>(16);
                 if let Ok(mut wake_guard) = WATCHER_WAKE_TX.lock() {
@@ -1257,7 +1257,7 @@ mod imp {
         let album_owned = album.to_string();
 
         let _ = std::thread::Builder::new()
-            .name("verse-artwork-fetch".to_string())
+            .name("noir-lyrics-artwork-fetch".to_string())
             .spawn(move || {
                 let fetched = props_owned
                     .Thumbnail()
@@ -2485,7 +2485,7 @@ mod tests {
         assert!(auth0);
 
         // Dead Wi-Fi stalls for 7 full seconds with GSMTC stuck at raw_pos_ms=0.
-        // VERSE must stay Buffering at 0ms and NEVER synthesize 0 -> 7000ms.
+        // Noir-Lyrics must stay Buffering at 0ms and NEVER synthesize 0 -> 7000ms.
         for sec in 1..=7 {
             let (p_stall, st_stall, auth_stall) = resolve_timeline_position(
                 &mut tracker,

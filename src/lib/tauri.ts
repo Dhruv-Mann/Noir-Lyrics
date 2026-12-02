@@ -11,7 +11,7 @@ import type {
   PlaybackState,
   PlatformCapabilities,
   ResolvedTheme,
-} from "../types/verse";
+} from "../types/noirLyrics";
 
 export const DEFAULT_SETTINGS: AppSettings = {
   visualMode: "neural",
@@ -241,7 +241,8 @@ export async function listenPlaybackStateChanged(
 // Browser Preview Idle Fallback (Desktop features require Tauri runtime)
 // ---------------------------------------------------------------------------
 
-const PREVIEW_SETTINGS_KEY = "verse.preview.settings.v1";
+const PREVIEW_SETTINGS_KEY = "noir-lyrics.preview.settings.v1";
+const LEGACY_PREVIEW_SETTINGS_KEY = "verse.preview.settings.v1";
 
 function getPreviewPlaybackState(): PlaybackState {
   return {
@@ -259,7 +260,7 @@ function getPreviewPlaybackState(): PlaybackState {
     artworkBase64: null,
     timestampUnixMs: Date.now(),
     sourceApp: "Apple Music",
-    statusMessage: "Launch the VERSE desktop app and play a song in Apple Music to visualize lyrics.",
+    statusMessage: "Launch the Noir-Lyrics desktop app and play a song in Apple Music to visualize lyrics.",
   };
 }
 
@@ -345,7 +346,8 @@ export async function applyLyricsCandidate(params: {
   });
 }
 
-const STUDIO_FX_KEY = "verse.studio.fx.v1";
+const STUDIO_FX_KEY = "noir-lyrics.studio.fx.v1";
+const LEGACY_STUDIO_FX_KEY = "verse.studio.fx.v1";
 
 interface StudioFxPrefs {
   cameraAngle: CameraAngle;
@@ -356,7 +358,9 @@ interface StudioFxPrefs {
 
 function loadStudioFxPrefs(): Partial<StudioFxPrefs> {
   try {
-    const raw = localStorage.getItem(STUDIO_FX_KEY);
+    const raw =
+      localStorage.getItem(STUDIO_FX_KEY) ??
+      localStorage.getItem(LEGACY_STUDIO_FX_KEY);
     if (!raw) return {};
     return JSON.parse(raw) as Partial<StudioFxPrefs>;
   } catch {
@@ -376,7 +380,9 @@ export async function getSettings(): Promise<AppSettings> {
   const fx = loadStudioFxPrefs();
   if (!isTauriRuntime()) {
     try {
-      const raw = localStorage.getItem(PREVIEW_SETTINGS_KEY);
+      const raw =
+        localStorage.getItem(PREVIEW_SETTINGS_KEY) ??
+        localStorage.getItem(LEGACY_PREVIEW_SETTINGS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<AppSettings>;
         return {
@@ -432,7 +438,7 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
   };
 }
 
-const TRACK_OFFSET_PREVIEW_PREFIX = "verse.track_offset.v1:";
+const TRACK_OFFSET_PREVIEW_PREFIX = "noir-lyrics.track_offset.v1:";
 
 function buildTrackOffsetPreviewKey(
   sourceName: string,
@@ -518,7 +524,7 @@ export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
       appleMusicSupported: false,
       appDataDir: "Browser localStorage (Preview)",
       limitations: [
-        "Browser preview does not support native OS media hooks; launch the VERSE desktop app for live Apple Music sync.",
+        "Browser preview does not support native OS media hooks; launch the Noir-Lyrics desktop app for live Apple Music sync.",
       ],
     };
   }

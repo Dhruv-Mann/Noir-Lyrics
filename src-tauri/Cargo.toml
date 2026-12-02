@@ -1,12 +1,13 @@
 [package]
-name = "verse"
-version = "0.1.0"
-description = "VERSE — Cinematic 3D Lyrics Desktop Companion"
-authors = ["VERSE Team"]
+name = "noir_lyrics"
+version = "1.0.0"
+description = "Noir-Lyrics — Cinematic 3D word-synced lyrics desktop companion for Apple Music on Windows"
+authors = ["Noir-Lyrics Contributors"]
+license = "MIT"
 edition = "2021"
 
 [lib]
-name = "verse_lib"
+name = "noir_lyrics_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
