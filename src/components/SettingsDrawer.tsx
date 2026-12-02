@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  FileDown,
   Info,
   Keyboard,
   Monitor,
@@ -27,12 +29,13 @@ interface SettingsDrawerProps {
   osReducedMotion: boolean;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onExportSyncTrace?: () => Promise<string>;
 }
 
 const SHORTCUTS = [
-  { keys: "1", action: "Neural Constellation" },
+  { keys: "[ / ]", action: "Nudge Song Sync (-50ms / +50ms, saved per song)" },
+  { keys: "- / +", action: "Nudge Song Sync (-100ms / +100ms)" },
   { keys: "C", action: "Switch Camera Angle (Close-Up / Orbit)" },
-  { keys: "- / +", action: "Nudge Lyric Sync (-0.1s / +0.1s)" },
   { keys: "F or F11", action: "Toggle Fullscreen" },
   { keys: "T", action: "Toggle Always on Top" },
   { keys: "M", action: "Toggle Compact Floating Mode" },
@@ -50,7 +53,9 @@ export function SettingsDrawer({
   osReducedMotion,
   onClose,
   onUpdateSettings,
+  onExportSyncTrace,
 }: SettingsDrawerProps) {
+  const [traceNotice, setTraceNotice] = useState<string | null>(null);
   const isLight = resolvedTheme === "light";
   const panelStyle = isLight
     ? "border-black/10 bg-[#f8f5ee]/94 text-zinc-900"
@@ -304,7 +309,64 @@ export function SettingsDrawer({
                 <div>
                   <div className="mb-1.5 flex items-center justify-between text-xs">
                     <span className="font-semibold uppercase tracking-[0.14em] opacity-75">
-                      Lyric Timing Offset
+                      Speaker / Output Latency
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {(settings.audioLatencyMs ?? 0) !== 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onUpdateSettings({ audioLatencyMs: 0 })}
+                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider opacity-70 transition-opacity hover:bg-white/10 hover:opacity-100"
+                        >
+                          Reset
+                        </button>
+                      )}
+                      <span className="font-time opacity-80">
+                        {settings.audioLatencyMs ?? 0}ms
+                      </span>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={-500}
+                    max={1000}
+                    step={10}
+                    value={settings.audioLatencyMs ?? 0}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        audioLatencyMs: parseInt(e.target.value, 10),
+                      })
+                    }
+                    className="w-full accent-current"
+                  />
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {[
+                      { label: "Wired (0ms)", val: 0 },
+                      { label: "Bluetooth (180ms)", val: 180 },
+                      { label: "AirPlay (280ms)", val: 280 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => onUpdateSettings({ audioLatencyMs: preset.val })}
+                        className={`rounded-full border px-2 py-0.5 transition ${
+                          (settings.audioLatencyMs ?? 0) === preset.val
+                            ? isLight
+                              ? "border-zinc-900 bg-zinc-900 text-white"
+                              : "border-white/30 bg-white/15 text-white"
+                            : "border-current/15 opacity-70 hover:opacity-100"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                    <span className="font-semibold uppercase tracking-[0.14em] opacity-75">
+                      Global Base Offset
                     </span>
                     <div className="flex items-center gap-2">
                       {(settings.lyricOffsetMs ?? 0) !== 0 && (
@@ -437,9 +499,36 @@ export function SettingsDrawer({
 
                 <p className={`text-[11px] leading-relaxed ${mutedText}`}>
                   VERSE connects automatically to Apple Music via Windows Media
-                  Session + Hardware WASAPI audio gate with zero account sign-in
-                  needed.
+                  Session + Hardware WASAPI audio gate with a symmetric median-slew
+                  clock and per-song SQLite offsets ({"["} / {"]"}).
                 </p>
+
+                {onExportSyncTrace && (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onExportSyncTrace().then(
+                          (path) => setTraceNotice(`Saved: ${path}`),
+                          (err) => setTraceNotice(`Export failed: ${String(err)}`)
+                        );
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                        isLight
+                          ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
+                          : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
+                      }`}
+                    >
+                      <FileDown className="h-3.5 w-3.5" />
+                      Export Sync Trace (CSV)
+                    </button>
+                    {traceNotice && (
+                      <p className={`break-all font-time text-[10px] ${mutedText}`}>
+                        {traceNotice}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {playback.statusMessage && (
                   <p className="rounded-lg border border-current/10 bg-current/[0.04] px-2.5 py-2 text-[11px] opacity-80">

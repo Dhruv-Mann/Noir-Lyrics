@@ -1,8 +1,9 @@
-import { Search } from "lucide-react";
+import { AlertTriangle, Search } from "lucide-react";
 import { useState } from "react";
 import { formatTimeMs } from "../lib/lyricSync";
 import { isIdlePlayback } from "../lib/tauri";
 import type {
+  LyricsResult,
   PlaybackState,
   ResolvedTheme,
 } from "../types/verse";
@@ -10,12 +11,13 @@ import type {
 interface NowPlayingDockProps {
   playback: PlaybackState;
   positionMs: number;
+  lyrics?: LyricsResult | null;
   theme: ResolvedTheme;
   isIdle: boolean;
   compactMode: boolean;
   settingsOpen: boolean;
-  lyricOffsetMs?: number;
-  onAdjustLyricOffset?: (deltaMs: number) => void;
+  globalOffsetMs?: number;
+  onSetGlobalOffset?: (offsetMs: number) => void;
   onOpenSettings?: () => void;
   onOpenLyricsSearch?: () => void;
 }
@@ -44,12 +46,13 @@ function AppleMusicIcon({ isLight }: { isLight: boolean }) {
 export function NowPlayingDock({
   playback,
   positionMs,
+  lyrics,
   theme,
   isIdle,
   compactMode,
   settingsOpen,
-  lyricOffsetMs = 0,
-  onAdjustLyricOffset,
+  globalOffsetMs = 0,
+  onSetGlobalOffset,
   onOpenSettings,
   onOpenLyricsSearch,
 }: NowPlayingDockProps) {
@@ -102,40 +105,61 @@ export function NowPlayingDock({
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5">
-              {!compactMode && onAdjustLyricOffset && (
+              {!compactMode && lyrics?.lowConfidence && onOpenLyricsSearch && (
+                <button
+                  type="button"
+                  onClick={onOpenLyricsSearch}
+                  title={`Provider (${lyrics.sourceName}) duration differs${
+                    lyrics.durationDiffMs
+                      ? ` (${lyrics.durationDiffMs > 0 ? "+" : ""}${(
+                          lyrics.durationDiffMs / 1000
+                        ).toFixed(1)}s)`
+                      : ""
+                  } — click to pick a better match`}
+                  className={`mr-1 flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                    isLight
+                      ? "border-amber-600/30 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25"
+                      : "border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  }`}
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  Approx Match
+                </button>
+              )}
+
+              {!compactMode && onSetGlobalOffset && (
                 <div
-                  className={`mr-1 flex items-center gap-0.5 rounded-full border px-1 py-0.5 ${
+                  className={`mr-1 flex items-center gap-2 rounded-full border px-2.5 py-1 ${
                     isLight
                       ? "border-black/10 bg-black/[0.04] text-zinc-700"
                       : "border-white/10 bg-white/[0.05] text-zinc-300"
                   }`}
-                  title="Lyric timing offset (- / + keys)"
+                  title="Global Lyric Timing Offset (-3.0s to +3.0s · [ / ] ±50ms)"
                 >
+                  <input
+                    type="range"
+                    min={-3000}
+                    max={3000}
+                    step={50}
+                    value={Math.max(-3000, Math.min(3000, globalOffsetMs))}
+                    onChange={(e) => onSetGlobalOffset(parseInt(e.target.value, 10))}
+                    aria-label="Global Lyric Timing Offset"
+                    className="h-1 w-20 cursor-pointer accent-current sm:w-28"
+                  />
                   <button
                     type="button"
-                    onClick={() => onAdjustLyricOffset(-100)}
-                    aria-label="Delay lyrics by 100ms"
-                    title="Delay lyrics (-0.1s)"
-                    className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
-                      isLight ? "hover:bg-black/10" : "hover:bg-white/12"
-                    }`}
+                    onClick={() => {
+                      if (globalOffsetMs !== 0) onSetGlobalOffset(0);
+                    }}
+                    title={
+                      globalOffsetMs !== 0
+                        ? "Click to reset global offset to 0.00s"
+                        : "Global lyric timing offset"
+                    }
+                    className="font-time min-w-[3rem] text-right text-[10px] opacity-85 hover:opacity-100"
                   >
-                    -
-                  </button>
-                  <span className="font-time min-w-[2.8rem] text-center text-[10px] opacity-80">
-                    {(lyricOffsetMs ?? 0) > 0 ? "+" : ""}
-                    {((lyricOffsetMs ?? 0) / 1000).toFixed(1)}s
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onAdjustLyricOffset(100)}
-                    aria-label="Advance lyrics by 100ms"
-                    title="Advance lyrics (+0.1s)"
-                    className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none transition-colors ${
-                      isLight ? "hover:bg-black/10" : "hover:bg-white/12"
-                    }`}
-                  >
-                    +
+                    {globalOffsetMs > 0 ? "+" : ""}
+                    {(globalOffsetMs / 1000).toFixed(2)}s
                   </button>
                 </div>
               )}

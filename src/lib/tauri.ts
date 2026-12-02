@@ -27,6 +27,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showWordSync: true,
   fontScale: 1.0,
   lyricOffsetMs: 0,
+  audioLatencyMs: 0,
 };
 
 export function isTauriRuntime(): boolean {
@@ -290,6 +291,9 @@ export async function fetchLyrics(params: {
       plainLines: [],
       message: null,
       fromCache: false,
+      matchedDurationMs: null,
+      durationDiffMs: null,
+      lowConfidence: false,
     };
   }
   return invoke<LyricsResult>("fetch_lyrics", {
@@ -329,6 +333,9 @@ export async function applyLyricsCandidate(params: {
       plainLines: [],
       message: null,
       fromCache: false,
+      matchedDurationMs: null,
+      durationDiffMs: null,
+      lowConfidence: false,
     };
   }
   return invoke<LyricsResult>("apply_lyrics_candidate", {
@@ -423,6 +430,85 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     particleIntensity: normalized.particleIntensity,
     visualEffectsEnabled: normalized.visualEffectsEnabled,
   };
+}
+
+const TRACK_OFFSET_PREVIEW_PREFIX = "verse.track_offset.v1:";
+
+function buildTrackOffsetPreviewKey(
+  sourceName: string,
+  title: string,
+  artist: string,
+  durationMs?: number | null
+): string {
+  const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+  const durSec = durationMs && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+  return `${TRACK_OFFSET_PREVIEW_PREFIX}${norm(sourceName)}::${norm(artist)}::${norm(title)}::${durSec}`;
+}
+
+export async function getTrackOffset(params: {
+  sourceName: string;
+  title: string;
+  artist: string;
+  durationMs?: number | null;
+}): Promise<number> {
+  if (!isTauriRuntime()) {
+    try {
+      const raw = localStorage.getItem(
+        buildTrackOffsetPreviewKey(params.sourceName, params.title, params.artist, params.durationMs)
+      );
+      return raw ? parseInt(raw, 10) || 0 : 0;
+    } catch {
+      return 0;
+    }
+  }
+  return invoke<number>("get_track_offset", {
+    sourceName: params.sourceName,
+    title: params.title,
+    artist: params.artist,
+    durationMs: params.durationMs ?? null,
+  });
+}
+
+export async function saveTrackOffset(params: {
+  sourceName: string;
+  title: string;
+  artist: string;
+  durationMs?: number | null;
+  offsetMs: number;
+}): Promise<number> {
+  const clamped = Math.max(-10000, Math.min(10000, Math.round(params.offsetMs)));
+  if (!isTauriRuntime()) {
+    try {
+      const key = buildTrackOffsetPreviewKey(
+        params.sourceName,
+        params.title,
+        params.artist,
+        params.durationMs
+      );
+      if (clamped === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, String(clamped));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return clamped;
+  }
+  return invoke<number>("save_track_offset", {
+    sourceName: params.sourceName,
+    title: params.title,
+    artist: params.artist,
+    durationMs: params.durationMs ?? null,
+    offsetMs: clamped,
+  });
+}
+
+export async function exportSyncTrace(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Unavailable in browser preview (desktop runtime only)";
+  }
+  return invoke<string>("export_sync_trace");
 }
 
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {

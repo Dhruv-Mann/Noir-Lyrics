@@ -134,6 +134,12 @@ pub struct LyricsResult {
     pub plain_lines: Vec<String>,
     pub message: Option<String>,
     pub from_cache: bool,
+    #[serde(default)]
+    pub matched_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub duration_diff_ms: Option<i64>,
+    #[serde(default)]
+    pub low_confidence: bool,
 }
 
 /// Candidate match returned by `search_lyrics` for Sonora-style manual lyric matching.
@@ -175,6 +181,8 @@ pub struct AppSettings {
     pub visual_effects_enabled: bool,
     #[serde(default)]
     pub lyric_offset_ms: i64,
+    #[serde(default)]
+    pub audio_latency_ms: i64,
 }
 
 fn default_visual_mode() -> String {
@@ -208,6 +216,7 @@ impl Default for AppSettings {
             particle_intensity: default_particle_intensity(),
             visual_effects_enabled: default_visual_effects_enabled(),
             lyric_offset_ms: 0,
+            audio_latency_ms: 0,
         }
     }
 }

@@ -5,16 +5,18 @@ import {
   rgbTupleString,
 } from "../lib/colorExtract";
 import { samplePlaybackClockMs } from "../lib/lyricSync";
-import { cycleVisualMode, normalizeVisualMode, VISUAL_MODES } from "../lib/modes";
+import { normalizeVisualMode, VISUAL_MODES } from "../lib/modes";
 import {
   applyLyricsCandidate,
   DEFAULT_SETTINGS,
+  exportSyncTrace,
   fetchLyrics,
   getArtworkSrc,
   getPlaybackState,
   getPlatformCapabilities,
   getSettings,
   getSystemTheme,
+  getTrackOffset,
   isIdlePlayback,
   isTauriRuntime,
   isWindowFullscreen,
@@ -24,6 +26,7 @@ import {
   listenWindowFocusChanged,
   listenWindowResized,
   saveSettings,
+  saveTrackOffset,
   setWindowAlwaysOnTop,
   setWindowFullscreen,
   setWindowSize,
@@ -51,6 +54,8 @@ export interface VerseSession {
   playback: PlaybackState;
   positionMs: number;
   syncedPositionMs: number;
+  trackOffsetMs: number;
+  effectiveOffsetMs: number;
   playbackClockRef: React.MutableRefObject<PlaybackClock>;
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
@@ -70,6 +75,8 @@ export interface VerseSession {
   effectiveReducedMotion: boolean;
   updateSettings: (patch: Partial<AppSettings>) => void;
   adjustLyricOffset: (deltaMs: number) => void;
+  resetTrackOffset: () => void;
+  exportSyncTraceLog: () => Promise<string>;
   setVisualMode: (mode: VisualMode) => void;
   toggleCameraAngle: () => void;
   toggleTheme: () => void;
@@ -103,6 +110,9 @@ export function useVerseSession(): VerseSession {
   const [positionMs, setPositionMs] = useState<number>(0);
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState<boolean>(false);
+  const [trackOffsetMs, setTrackOffsetMs] = useState<number>(0);
+  const trackOffsetRef = useRef<number>(0);
+  trackOffsetRef.current = trackOffsetMs;
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [palette, setPalette] = useState<ColorPalette>(DEFAULT_PALETTE);
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
@@ -353,26 +363,13 @@ export function useVerseSession(): VerseSession {
       }
 
       // Steady playing on the same song without timelineAuthoritative:
-      // Rust owns startup calibration, Wi-Fi buffering hold, and backward-seek confirmation.
-      if (delta < -90) {
-        if (delta < -3000) {
-          // Safety fallback for non-Windows platforms on large unflagged backward seeks
-          playbackClockRef.current = {
-            ...clock,
-            basePosMs: next.positionMs,
-            anchorPerfMs: anchorPerf,
-            durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
-            seq: clock.seq + 1,
-          };
-          setPositionMs(next.positionMs);
-          return;
-        }
-        // Ignore routine negative GSMTC quantization jitter unconditionally
-        blockedRegressionsTotalRef.current += 1;
+      // Rust runs a symmetric median-residual slewing clock (`0.10–0.25 ms/ms`), so follow it symmetrically
+      // in both directions without an asymmetric forward ratchet.
+      if (absDrift <= 20) {
         return;
       }
 
-      if (delta > 120) {
+      if (absDrift > 400) {
         playbackClockRef.current = {
           ...clock,
           basePosMs: next.positionMs,
@@ -381,11 +378,12 @@ export function useVerseSession(): VerseSession {
           seq: clock.seq + 1,
         };
         setPositionMs(next.positionMs);
-      } else if (delta > 25) {
-        const nudged = predictedNow + delta * 0.65;
+      } else {
+        // Gentle symmetric convergence (`±50%` blend) to mirror Rust's slewed anchor smoothly without jumps
+        const blended = Math.max(0, predictedNow + delta * 0.5);
         playbackClockRef.current = {
           ...clock,
-          basePosMs: nudged,
+          basePosMs: blended,
           anchorPerfMs: anchorPerf,
           durationMs: next.durationMs || Number.MAX_SAFE_INTEGER,
           seq: clock.seq + 1,
@@ -633,6 +631,22 @@ export function useVerseSession(): VerseSession {
         }
         setLyrics(res);
         setLyricsLoading(false);
+        if (res.status === "synced") {
+          void getTrackOffset({
+            sourceName: res.sourceName,
+            title: pb.title,
+            artist: pb.artist,
+            durationMs: pb.durationMs,
+          })
+            .then((savedOffset) => {
+              if (seq === lyricsSeqRef.current) {
+                setTrackOffsetMs(savedOffset);
+              }
+            })
+            .catch(() => {});
+        } else {
+          setTrackOffsetMs(0);
+        }
       }
     } catch (err) {
       if (seq === lyricsSeqRef.current) {
@@ -774,9 +788,25 @@ export function useVerseSession(): VerseSession {
       });
       if (seq === lyricsSeqRef.current) {
         setLyrics(res);
+        if (res.status === "synced") {
+          void getTrackOffset({
+            sourceName: res.sourceName,
+            title: playback.title,
+            artist: playback.artist,
+            durationMs: playback.durationMs,
+          })
+            .then((savedOffset) => {
+              if (seq === lyricsSeqRef.current) {
+                setTrackOffsetMs(savedOffset);
+              }
+            })
+            .catch(() => {});
+        } else {
+          setTrackOffsetMs(0);
+        }
       }
     },
-    [playback.title, playback.artist]
+    [playback.title, playback.artist, playback.durationMs]
   );
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
@@ -787,14 +817,36 @@ export function useVerseSession(): VerseSession {
     });
   }, []);
 
+  const persistCurrentTrackOffset = useCallback((nextOffset: number) => {
+    const clamped = Math.max(-10000, Math.min(10000, nextOffset));
+    setTrackOffsetMs(clamped);
+    const pb = latestPlaybackRef.current;
+    const lyr = latestLyricsRef.current;
+    if (!isIdlePlayback(pb) && lyr) {
+      void saveTrackOffset({
+        sourceName: lyr.sourceName,
+        title: pb.title,
+        artist: pb.artist,
+        durationMs: pb.durationMs,
+        offsetMs: clamped,
+      }).catch(() => {});
+    }
+  }, []);
+
   const adjustLyricOffset = useCallback(
     (deltaMs: number) => {
       const current = settingsRef.current.lyricOffsetMs ?? 0;
-      const nextOffset = Math.max(-5000, Math.min(5000, current + deltaMs));
+      const nextOffset = Math.max(-3000, Math.min(3000, current + deltaMs));
       updateSettings({ lyricOffsetMs: nextOffset });
     },
     [updateSettings]
   );
+
+  const resetTrackOffset = useCallback(() => {
+    persistCurrentTrackOffset(0);
+  }, [persistCurrentTrackOffset]);
+
+  const exportSyncTraceLog = useCallback(() => exportSyncTrace(), []);
 
   const setVisualMode = useCallback(
     (visualMode: VisualMode) => {
@@ -885,10 +937,12 @@ export function useVerseSession(): VerseSession {
 
       switch (e.key) {
         case "[":
-          setVisualMode(cycleVisualMode(settingsRef.current.visualMode, -1));
+          e.preventDefault();
+          adjustLyricOffset(-50);
           break;
         case "]":
-          setVisualMode(cycleVisualMode(settingsRef.current.visualMode, 1));
+          e.preventDefault();
+          adjustLyricOffset(50);
           break;
         case "F11":
           e.preventDefault();
@@ -959,13 +1013,19 @@ export function useVerseSession(): VerseSession {
     wakeChrome,
   ]);
 
-  const syncedPositionMs = Math.max(0, positionMs + (settings.lyricOffsetMs ?? 0));
+  const effectiveOffsetMs =
+    (settings.lyricOffsetMs ?? 0) +
+    trackOffsetMs -
+    (settings.audioLatencyMs ?? 0);
+  const syncedPositionMs = Math.max(0, positionMs + effectiveOffsetMs);
 
   return useMemo(
     () => ({
       playback,
       positionMs,
       syncedPositionMs,
+      trackOffsetMs,
+      effectiveOffsetMs,
       playbackClockRef,
       lyrics,
       lyricsLoading,
@@ -985,6 +1045,8 @@ export function useVerseSession(): VerseSession {
       effectiveReducedMotion,
       updateSettings,
       adjustLyricOffset,
+      resetTrackOffset,
+      exportSyncTraceLog,
       setVisualMode,
       toggleCameraAngle,
       toggleTheme,
@@ -999,6 +1061,8 @@ export function useVerseSession(): VerseSession {
       playback,
       positionMs,
       syncedPositionMs,
+      trackOffsetMs,
+      effectiveOffsetMs,
       lyrics,
       lyricsLoading,
       settings,
@@ -1015,6 +1079,8 @@ export function useVerseSession(): VerseSession {
       effectiveReducedMotion,
       updateSettings,
       adjustLyricOffset,
+      resetTrackOffset,
+      exportSyncTraceLog,
       setVisualMode,
       toggleCameraAngle,
       toggleTheme,

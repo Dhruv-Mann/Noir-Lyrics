@@ -68,6 +68,9 @@ export interface LyricsResult {
   plainLines: string[];
   message?: string | null;
   fromCache: boolean;
+  matchedDurationMs?: number | null;
+  durationDiffMs?: number | null;
+  lowConfidence?: boolean;
 }
 
 export interface LyricsCandidate {
@@ -99,6 +102,7 @@ export interface AppSettings {
   showWordSync: boolean;
   fontScale: number;
   lyricOffsetMs: number;
+  audioLatencyMs: number;
 }
 
 export interface PlatformCapabilities {

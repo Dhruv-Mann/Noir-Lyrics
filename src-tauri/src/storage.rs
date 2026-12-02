@@ -52,6 +52,11 @@ impl Storage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS track_offsets (
+                offset_key TEXT PRIMARY KEY,
+                offset_ms INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite tables: {e}"))?;
@@ -159,6 +164,56 @@ impl Storage {
         Ok(())
     }
 
+    /// Gets the saved per-track lyric offset (in ms) for `(source_name, title, artist, duration_ms)`.
+    pub fn get_track_offset(&self, offset_key: &str) -> Result<i64, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT offset_ms FROM track_offsets WHERE offset_key = ?1",
+                params![offset_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to query track offset: {e}"))?;
+        Ok(val.unwrap_or(0))
+    }
+
+    /// Saves a per-track lyric offset (in ms, clamped `-10_000..=10_000`). Writing `0` deletes the entry.
+    pub fn save_track_offset(&self, offset_key: &str, offset_ms: i64) -> Result<i64, String> {
+        let clamped = offset_ms.clamp(-10_000, 10_000);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        if clamped == 0 {
+            conn.execute(
+                "DELETE FROM track_offsets WHERE offset_key = ?1",
+                params![offset_key],
+            )
+            .map_err(|e| format!("Failed to clear track offset: {e}"))?;
+            return Ok(0);
+        }
+
+        let now = unix_timestamp_secs();
+        conn.execute(
+            "INSERT INTO track_offsets (offset_key, offset_ms, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(offset_key) DO UPDATE SET offset_ms = excluded.offset_ms, updated_at = excluded.updated_at",
+            params![offset_key, clamped, now],
+        )
+        .map_err(|e| format!("Failed to save track offset: {e}"))?;
+
+        let _ = conn.execute(
+            "DELETE FROM track_offsets WHERE offset_key IN (
+                SELECT offset_key FROM track_offsets ORDER BY updated_at DESC LIMIT -1 OFFSET 1000
+            )",
+            [],
+        );
+        Ok(clamped)
+    }
+
     /// Compares `stamp` against the persisted executable build/install stamp and clears stale
     /// `lyrics_cache`, `settings`, and legacy tables whenever a different `.exe` build is launched.
     pub fn sync_install_stamp(&self, stamp: &str) -> Result<bool, String> {
@@ -200,6 +255,32 @@ impl Storage {
 
         Ok(true)
     }
+}
+
+/// Builds a normalized key for per-track SQLite offset persistence: `(provider, artist, title, duration_secs)`.
+pub fn build_track_offset_key(
+    source_name: &str,
+    title: &str,
+    artist: &str,
+    duration_ms: Option<u64>,
+) -> String {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let dur_secs = duration_ms
+        .filter(|&d| d > 0)
+        .map(|d| ((d as f64) / 1000.0).round() as u64)
+        .unwrap_or(0);
+    format!(
+        "{}::{}::{}::{}",
+        norm(source_name),
+        norm(artist),
+        norm(title),
+        dur_secs
+    )
 }
 
 /// Normalizes any persisted/incoming visual mode to the single supported Neural Constellation mode (`"neural"`).
@@ -298,6 +379,9 @@ mod tests {
             plain_lines: vec!["Line one".to_string()],
             message: None,
             from_cache: false,
+            matched_duration_ms: None,
+            duration_diff_ms: None,
+            low_confidence: false,
         };
         storage
             .save_cached_lyrics("test artist::test track", &result)
@@ -325,6 +409,9 @@ mod tests {
             plain_lines: vec!["Old cached line".to_string()],
             message: None,
             from_cache: false,
+            matched_duration_ms: None,
+            duration_diff_ms: None,
+            low_confidence: false,
         };
         storage
             .save_cached_lyrics("old artist::old track", &old_lyrics)
@@ -405,5 +492,22 @@ mod tests {
         let reset_settings_b = storage.load_settings().expect("load settings on build-b");
         assert_eq!(reset_settings_b.lyric_offset_ms, 0);
         assert_eq!(reset_settings_b.font_scale, 1.0);
+    }
+
+    #[test]
+    fn per_track_offsets_persist_and_clear_on_zero() {
+        let storage = Storage::in_memory().expect("in-memory db");
+        let key = build_track_offset_key("LRCLIB", "Nights", "Frank Ocean", Some(307_200));
+        assert_eq!(storage.get_track_offset(&key).expect("default 0"), 0);
+
+        let saved = storage
+            .save_track_offset(&key, -250)
+            .expect("save per-track offset");
+        assert_eq!(saved, -250);
+        assert_eq!(storage.get_track_offset(&key).expect("reload offset"), -250);
+
+        // Zero cleans row
+        assert_eq!(storage.save_track_offset(&key, 0).expect("clear zero"), 0);
+        assert_eq!(storage.get_track_offset(&key).expect("cleared"), 0);
     }
 }

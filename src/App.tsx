@@ -44,6 +44,7 @@ export function App() {
     playback,
     positionMs,
     syncedPositionMs,
+    effectiveOffsetMs,
     playbackClockRef,
     lyrics,
     lyricsLoading,
@@ -62,7 +63,7 @@ export function App() {
     osReducedMotion,
     effectiveReducedMotion,
     updateSettings,
-    adjustLyricOffset,
+    exportSyncTraceLog,
     setVisualMode,
     toggleCameraAngle,
     toggleTheme,
@@ -120,6 +121,7 @@ export function App() {
         lyrics={lyrics}
         palette={palette}
         settings={settings}
+        effectiveOffsetMs={effectiveOffsetMs}
         isVisible={isWindowVisible}
         reducedMotion={effectiveReducedMotion}
       />
@@ -378,12 +380,13 @@ export function App() {
       <NowPlayingDock
         playback={playback}
         positionMs={positionMs}
+        lyrics={lyrics}
         theme={resolvedTheme}
         isIdle={isIdle}
         compactMode={settings.compactMode}
         settingsOpen={settingsOpen}
-        lyricOffsetMs={settings.lyricOffsetMs}
-        onAdjustLyricOffset={adjustLyricOffset}
+        globalOffsetMs={settings.lyricOffsetMs ?? 0}
+        onSetGlobalOffset={(offsetMs) => updateSettings({ lyricOffsetMs: offsetMs })}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenLyricsSearch={() => setLyricsSearchOpen(true)}
       />
@@ -423,6 +426,7 @@ export function App() {
         osReducedMotion={osReducedMotion}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
+        onExportSyncTrace={exportSyncTraceLog}
       />
     </div>
   );

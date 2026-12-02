@@ -113,15 +113,62 @@ struct NeteaseLyricBlock {
 
 /// Fetches lyrics across SQLite cache -> LyricsPlus + Karalyr + Clean LRCLIB -> NetEase,
 /// ranking Word-Synced > Line-Synced > Plain > Instrumental.
+fn rounded_duration_secs(dur_ms: u64) -> u64 {
+    ((dur_ms as f64) / 1000.0).round().max(1.0) as u64
+}
+
+fn evaluate_duration_confidence(
+    res: &mut LyricsResult,
+    declared_dur_ms: Option<u64>,
+    track_dur_ms: Option<u64>,
+) -> bool {
+    res.matched_duration_ms = declared_dur_ms.or(res.matched_duration_ms);
+    let Some(track_ms) = track_dur_ms.filter(|&d| d >= 30_000) else {
+        res.low_confidence = false;
+        return true;
+    };
+    let last_end_ms = res.synced_lines.last().map(|l| l.end_ms).unwrap_or(0);
+
+    if let Some(decl) = res.matched_duration_ms.filter(|&d| d > 0) {
+        let diff = decl as i64 - track_ms as i64;
+        res.duration_diff_ms = Some(diff);
+        let line_sane = res.synced_lines.len() < 4
+            || (last_end_ms <= track_ms.saturating_add(8_000) && last_end_ms >= track_ms / 3);
+        let strict_ok = diff.abs() <= 2_500 && line_sane;
+        res.low_confidence = res.status == LyricsStatus::Synced && !strict_ok;
+        return strict_ok;
+    }
+
+    if res.status == LyricsStatus::Synced && res.synced_lines.len() >= 4 {
+        if last_end_ms > track_ms.saturating_add(5_000) {
+            res.duration_diff_ms = Some(last_end_ms as i64 - track_ms as i64);
+            res.low_confidence = true;
+            return false;
+        }
+        if last_end_ms < track_ms / 3 {
+            res.duration_diff_ms = Some(last_end_ms as i64 - track_ms as i64);
+            res.low_confidence = true;
+            return false;
+        }
+    }
+    res.low_confidence = false;
+    true
+}
+
 fn duration_matches_track(res: &LyricsResult, duration_ms: Option<u64>) -> bool {
     let Some(track_ms) = duration_ms.filter(|&d| d >= 30_000) else {
         return true;
     };
+    if let Some(decl) = res.matched_duration_ms.filter(|&d| d > 0) {
+        if decl.abs_diff(track_ms) > 12_000 {
+            return false;
+        }
+    }
     if res.synced_lines.len() < 4 {
         return true;
     }
     let last_end_ms = res.synced_lines.last().map(|l| l.end_ms).unwrap_or(0);
-    last_end_ms <= track_ms.saturating_add(25_000) && last_end_ms >= track_ms / 3
+    last_end_ms <= track_ms.saturating_add(12_000) && last_end_ms >= track_ms / 3
 }
 
 pub async fn fetch_lyrics(
@@ -209,18 +256,22 @@ pub async fn fetch_lyrics(
 
     let mut best: Option<(i32, LyricsResult)> = None;
     while let Some(maybe_cand) = rx.recv().await {
-        if let Some(cand) = maybe_cand {
+        if let Some(mut cand) = maybe_cand {
+            let declared = cand.matched_duration_ms;
+            let exact_dur = evaluate_duration_confidence(&mut cand, declared, duration_ms);
             let base_score = quality_rank(&cand);
             let matches_dur = duration_matches_track(&cand, duration_ms);
-            let rank = if matches_dur {
+            let rank = if exact_dur {
                 base_score
+            } else if matches_dur {
+                base_score.saturating_sub(45)
             } else {
-                base_score.saturating_sub(50)
+                base_score.saturating_sub(90)
             };
             if best.as_ref().is_none_or(|(b_score, _)| rank > *b_score) {
                 best = Some((rank, cand));
             }
-            if base_score >= 110 && matches_dur {
+            if base_score >= 110 && exact_dur {
                 h1.abort();
                 h2.abort();
                 h3.abort();
@@ -229,16 +280,25 @@ pub async fn fetch_lyrics(
         }
     }
 
-    // Only skip NetEase fallback if we already have synced lyrics.
-    let has_synced = best
-        .as_ref()
-        .is_some_and(|(_, res)| res.status == LyricsStatus::Synced && !res.synced_lines.is_empty());
+    // Only skip NetEase fallback if we already have high-confidence synced lyrics.
+    let has_strong_synced = best.as_ref().is_some_and(|(_, res)| {
+        res.status == LyricsStatus::Synced && !res.synced_lines.is_empty() && !res.low_confidence
+    });
 
-    if !has_synced {
-        if let Some(netease_res) =
+    if !has_strong_synced {
+        if let Some(mut netease_res) =
             query_netease(http, &clean_t, &clean_a, duration_ms, &had_http_response).await
         {
-            let score = quality_rank(&netease_res);
+            let declared = netease_res.matched_duration_ms;
+            let exact_dur = evaluate_duration_confidence(&mut netease_res, declared, duration_ms);
+            let base_score = quality_rank(&netease_res);
+            let score = if exact_dur {
+                base_score
+            } else if duration_matches_track(&netease_res, duration_ms) {
+                base_score.saturating_sub(45)
+            } else {
+                base_score.saturating_sub(90)
+            };
             if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
                 best = Some((score, netease_res));
             }
@@ -268,6 +328,9 @@ pub async fn fetch_lyrics(
                     .to_string(),
             ),
             from_cache: false,
+            matched_duration_ms: None,
+            duration_diff_ms: None,
+            low_confidence: false,
         };
     }
 
@@ -343,7 +406,7 @@ pub async fn apply_lyrics_candidate(
                         .filter(|t| !t.is_empty())
                         .collect()
                 });
-            LyricsResult {
+            let mut res = LyricsResult {
                 status: LyricsStatus::Synced,
                 source_name: candidate.source_name,
                 track_title: candidate.track_title,
@@ -352,7 +415,12 @@ pub async fn apply_lyrics_candidate(
                 plain_lines,
                 message: None,
                 from_cache: false,
-            }
+                matched_duration_ms: candidate.duration_ms,
+                duration_diff_ms: None,
+                low_confidence: false,
+            };
+            let _ = evaluate_duration_confidence(&mut res, candidate.duration_ms, None);
+            res
         } else {
             build_plain_or_not_found(
                 candidate.source_name,
@@ -399,6 +467,9 @@ fn build_plain_or_not_found(
                 plain_lines,
                 message: Some("Synced lyrics unavailable; showing plain lyrics".to_string()),
                 from_cache: false,
+                matched_duration_ms: None,
+                duration_diff_ms: None,
+                low_confidence: false,
             };
         }
     }
@@ -589,7 +660,7 @@ async fn query_lyricsplus(
         params.push(("album", alb.to_string()));
     }
     if let Some(dur_ms) = duration_ms.filter(|&d| d > 0) {
-        params.push(("duration", ((dur_ms / 1000).max(1)).to_string()));
+        params.push(("duration", rounded_duration_secs(dur_ms).to_string()));
     }
 
     // Race all LyricsPlus mirrors concurrently so a single dead mirror never adds 5-10s of latency.
@@ -664,6 +735,9 @@ fn parse_lyricsplus_payload(
             plain_lines: Vec::new(),
             message: Some("Instrumental track".to_string()),
             from_cache: false,
+            matched_duration_ms: None,
+            duration_diff_ms: None,
+            low_confidence: false,
         });
     }
 
@@ -743,6 +817,9 @@ fn parse_lyricsplus_payload(
         plain_lines,
         message: None,
         from_cache: false,
+        matched_duration_ms: None,
+        duration_diff_ms: None,
+        low_confidence: false,
     })
 }
 
@@ -844,7 +921,7 @@ async fn query_karalyr(
         ("artist_name", artist.to_string()),
     ];
     if let Some(dur_ms) = duration_ms.filter(|&d| d > 0) {
-        params.push(("duration", ((dur_ms / 1000).max(1)).to_string()));
+        params.push(("duration", rounded_duration_secs(dur_ms).to_string()));
     }
 
     let resp = http
@@ -893,7 +970,7 @@ async fn query_lrclib(
         get_params.push(("album_name", alb.to_string()));
     }
     if let Some(dur_ms) = duration_ms.filter(|&d| d > 0) {
-        get_params.push(("duration", ((dur_ms / 1000).max(1)).to_string()));
+        get_params.push(("duration", rounded_duration_secs(dur_ms).to_string()));
     }
 
     let mut best: Option<LyricsResult> = None;
@@ -1009,8 +1086,13 @@ async fn run_lrclib_search(
 
     let mut fallback: Option<LyricsResult> = None;
     for rec in records {
-        let mapped = map_lrclib_record(rec, fallback_title, fallback_artist, duration_ms, "LRCLIB");
-        if duration_matches_track(&mapped, duration_ms) {
+        let decl_ms = rec
+            .duration
+            .filter(|&d| d > 0.0)
+            .map(|d| (d * 1000.0).round() as u64);
+        let mut mapped =
+            map_lrclib_record(rec, fallback_title, fallback_artist, duration_ms, "LRCLIB");
+        if evaluate_duration_confidence(&mut mapped, decl_ms, duration_ms) {
             return Some(mapped);
         }
         if fallback.is_none() {
@@ -1092,12 +1174,14 @@ fn score_lrclib_record(
 
     if let (Some(target), Some(dur)) = (target_secs, record.duration) {
         let diff = (target - dur).abs();
-        let penalty = if diff <= 15.0 {
-            diff * 6.0
+        if diff <= 2.5 {
+            score += 450 - (diff * 12.0) as i64;
+        } else if diff <= 6.0 {
+            score -= (diff * 20.0) as i64;
         } else {
-            90.0 + (diff - 15.0) * 25.0
-        };
-        score -= penalty as i64;
+            let penalty = 220.0 + (diff - 6.0) * 45.0;
+            score -= penalty as i64;
+        }
     }
     score
 }
@@ -1217,6 +1301,9 @@ async fn query_netease(
                     plain_lines,
                     message: None,
                     from_cache: false,
+                    matched_duration_ms: cand.duration_ms,
+                    duration_diff_ms: None,
+                    low_confidence: false,
                 });
             }
         }
@@ -1334,12 +1421,11 @@ fn map_lrclib_record(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| fallback_artist.to_string());
 
-    let effective_dur = duration_ms.or_else(|| {
-        record
-            .duration
-            .filter(|&d| d > 0.0)
-            .map(|d| (d * 1000.0) as u64)
-    });
+    let record_decl_ms = record
+        .duration
+        .filter(|&d| d > 0.0)
+        .map(|d| (d * 1000.0).round() as u64);
+    let effective_dur = duration_ms.or(record_decl_ms);
 
     if let Some(synced_raw) = record.synced_lyrics.filter(|s| !s.trim().is_empty()) {
         let synced_lines = lrc::parse_lrc(&synced_raw, effective_dur);
@@ -1360,7 +1446,7 @@ fn map_lrclib_record(
             } else {
                 source_name
             };
-            return LyricsResult {
+            let mut res = LyricsResult {
                 status: LyricsStatus::Synced,
                 source_name: tag.to_string(),
                 track_title,
@@ -1369,7 +1455,12 @@ fn map_lrclib_record(
                 plain_lines,
                 message: None,
                 from_cache: false,
+                matched_duration_ms: record_decl_ms,
+                duration_diff_ms: None,
+                low_confidence: false,
             };
+            let _ = evaluate_duration_confidence(&mut res, record_decl_ms, duration_ms);
+            return res;
         }
     }
 
@@ -1383,6 +1474,9 @@ fn map_lrclib_record(
             plain_lines: Vec::new(),
             message: Some("Instrumental track".to_string()),
             from_cache: false,
+            matched_duration_ms: record_decl_ms,
+            duration_diff_ms: None,
+            low_confidence: false,
         };
     }
 
@@ -1398,6 +1492,9 @@ fn map_lrclib_record(
                 plain_lines,
                 message: Some("Synced lyrics unavailable; showing plain lyrics".to_string()),
                 from_cache: false,
+                matched_duration_ms: None,
+                duration_diff_ms: None,
+                low_confidence: false,
             };
         }
     }
@@ -1415,6 +1512,9 @@ fn not_found_result(title: &str, artist: &str, msg: &str) -> LyricsResult {
         plain_lines: Vec::new(),
         message: Some(msg.to_string()),
         from_cache: false,
+        matched_duration_ms: None,
+        duration_diff_ms: None,
+        low_confidence: false,
     }
 }
 
@@ -1546,5 +1646,42 @@ mod tests {
 
         assert!(s_word > s_line, "Expected word-synced ({s_word}) > line-synced ({s_line})");
         assert!(s_line > s_cover, "Expected artist+duration match ({s_line}) > drifted cover ({s_cover})");
+    }
+
+    #[test]
+    fn lrclib_strict_2s_duration_flags_mismatched_masters_low_confidence() {
+        let close_rec = LrclibRecord {
+            id: Some(10),
+            track_name: Some("Nights".to_string()),
+            artist_name: Some("Frank Ocean".to_string()),
+            album_name: Some("Blonde".to_string()),
+            duration: Some(307.0),
+            instrumental: Some(false),
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00] Round your city".to_string()),
+        };
+        let radio_edit = LrclibRecord {
+            id: Some(11),
+            track_name: Some("Nights".to_string()),
+            artist_name: Some("Frank Ocean".to_string()),
+            album_name: Some("Blonde".to_string()),
+            duration: Some(299.0),
+            instrumental: Some(false),
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00] <00:10.00> Round <00:10.50> your".to_string()),
+        };
+
+        let s_close = score_lrclib_record(&close_rec, "Nights", "Frank Ocean", Some(307.2));
+        let s_radio = score_lrclib_record(&radio_edit, "Nights", "Frank Ocean", Some(307.2));
+        assert!(
+            s_close > s_radio,
+            "Exact ±2.5s master ({s_close}) must outrank wrong-master enhanced edit ({s_radio})"
+        );
+
+        let mapped_close = map_lrclib_record(close_rec, "Nights", "Frank Ocean", Some(307_200), "LRCLIB");
+        assert!(!mapped_close.low_confidence);
+
+        let mapped_radio = map_lrclib_record(radio_edit, "Nights", "Frank Ocean", Some(307_200), "LRCLIB");
+        assert!(mapped_radio.low_confidence);
     }
 }

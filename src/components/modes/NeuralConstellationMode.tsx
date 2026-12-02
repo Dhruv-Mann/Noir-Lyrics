@@ -45,6 +45,7 @@ export interface NeuralConstellationModeProps {
   lyrics: LyricsResult | null;
   palette: ColorPalette;
   settings: AppSettings;
+  effectiveOffsetMs?: number;
   isVisible?: boolean;
   reducedMotion?: boolean;
 }
@@ -2094,6 +2095,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
   sliceSigRef,
   onSliceSigChange,
   settings,
+  effectiveOffsetMs,
   reducedMotion,
   shouldAnimate,
   cameraAngle,
@@ -2109,6 +2111,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
   sliceSigRef: React.MutableRefObject<string>;
   onSliceSigChange: (nextSig: string) => void;
   settings: AppSettings;
+  effectiveOffsetMs: number;
   reducedMotion: boolean;
   shouldAnimate: boolean;
   cameraAngle: NeuralCameraAngle;
@@ -2139,7 +2142,7 @@ const NeuralSceneContent = memo(function NeuralSceneContent({
         nodes={nodes}
         playbackClockRef={playbackClockRef}
         fallbackPosMsRef={fallbackPosMsRef}
-        offsetMs={settings.lyricOffsetMs ?? 0}
+        offsetMs={effectiveOffsetMs}
         posMsRef={posMsRef}
         latestIdxRef={latestIdxRef}
         activeIdxRef={activeIdxRef}
@@ -2256,9 +2259,11 @@ export default function NeuralConstellationMode({
   playbackClockRef,
   lyrics,
   settings,
+  effectiveOffsetMs,
   isVisible = true,
   reducedMotion = false,
 }: NeuralConstellationModeProps) {
+  const resolvedOffsetMs = effectiveOffsetMs ?? settings.lyricOffsetMs ?? 0;
   const [webglReady] = useState<boolean>(() => detectWebGLSupport());
   const [contextEpoch, setContextEpoch] = useState<number>(0);
   const [contextLost, setContextLost] = useState<boolean>(false);
@@ -2285,7 +2290,7 @@ export default function NeuralConstellationMode({
   fallbackPosMsRef.current = positionMs;
 
   const initialPosMs = playbackClockRef
-    ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + (settings.lyricOffsetMs ?? 0))
+    ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + resolvedOffsetMs)
     : positionMs;
   const posMsRef = useRef<number>(initialPosMs);
   const latestIdxRef = useRef<number>(getLatestSpawnedIndex(nodes, initialPosMs));
@@ -2295,10 +2300,10 @@ export default function NeuralConstellationMode({
   const [windowSignature, setWindowSignature] = useState<string>(initialSig);
   const sliceSigRef = useRef<string>(initialSig);
 
-  // Sync immediately when tracks change, paused seeks happen, or lyricOffsetMs adjusts
+  // Sync immediately when tracks change, paused seeks happen, or per-track/latency offset adjusts
   useEffect(() => {
     const syncMs = playbackClockRef
-      ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + (settings.lyricOffsetMs ?? 0))
+      ? Math.max(0, samplePlaybackClockMs(playbackClockRef.current) + resolvedOffsetMs)
       : positionMs;
     posMsRef.current = syncMs;
     const latest = getLatestSpawnedIndex(nodes, syncMs);
@@ -2316,7 +2321,7 @@ export default function NeuralConstellationMode({
     const nextSig = computeWindowSignature(nodes, syncMs, latest);
     sliceSigRef.current = nextSig;
     setWindowSignature(nextSig);
-  }, [nodes, playbackClockRef, settings.lyricOffsetMs, shouldAnimate ? 0 : positionMs]);
+  }, [nodes, playbackClockRef, resolvedOffsetMs, shouldAnimate ? 0 : positionMs]);
 
   const visibleSlice = useMemo(() => {
     if (windowSignature === "empty") return [];
@@ -2377,6 +2382,7 @@ export default function NeuralConstellationMode({
             sliceSigRef={sliceSigRef}
             onSliceSigChange={setWindowSignature}
             settings={settings}
+            effectiveOffsetMs={resolvedOffsetMs}
             reducedMotion={effectiveReducedMotion}
             shouldAnimate={shouldAnimate}
             cameraAngle={cameraAngle}

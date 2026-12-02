@@ -126,12 +126,49 @@ async fn save_settings(
     settings.particle_intensity = settings.particle_intensity.clamp(0.0, 2.0);
     settings.font_scale = settings.font_scale.clamp(0.6, 2.0);
     settings.lyric_offset_ms = settings.lyric_offset_ms.clamp(-5000, 5000);
+    settings.audio_latency_ms = settings.audio_latency_ms.clamp(-1000, 1500);
 
     state.storage.save_settings(&settings)?;
     if let Ok(mut guard) = state.settings.write() {
         *guard = settings.clone();
     }
     Ok(settings)
+}
+
+#[tauri::command]
+async fn get_track_offset(
+    state: State<'_, AppState>,
+    source_name: String,
+    title: String,
+    artist: String,
+    duration_ms: Option<u64>,
+) -> Result<i64, String> {
+    let key = storage::build_track_offset_key(&source_name, &title, &artist, duration_ms);
+    state.storage.get_track_offset(&key)
+}
+
+#[tauri::command]
+async fn save_track_offset(
+    state: State<'_, AppState>,
+    source_name: String,
+    title: String,
+    artist: String,
+    duration_ms: Option<u64>,
+    offset_ms: i64,
+) -> Result<i64, String> {
+    let key = storage::build_track_offset_key(&source_name, &title, &artist, duration_ms);
+    state.storage.save_track_offset(&key, offset_ms)
+}
+
+#[tauri::command]
+async fn export_sync_trace(state: State<'_, AppState>) -> Result<String, String> {
+    let csv = media_windows::format_sync_trace_csv();
+    let path = state.app_data_dir.join("sync-trace.csv");
+    std::fs::create_dir_all(&state.app_data_dir)
+        .map_err(|e| format!("Failed to prepare app_data_dir for sync trace: {e}"))?;
+    std::fs::write(&path, csv)
+        .map_err(|e| format!("Failed to write sync-trace.csv: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -369,6 +406,9 @@ pub fn run() {
             apply_lyrics_candidate,
             get_settings,
             save_settings,
+            get_track_offset,
+            save_track_offset,
+            export_sync_trace,
             get_platform_capabilities,
         ])
         .run(tauri::generate_context!())
