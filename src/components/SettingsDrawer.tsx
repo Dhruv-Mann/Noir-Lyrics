@@ -1,18 +1,22 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  Database,
   FileDown,
   Info,
   Keyboard,
   Monitor,
   Moon,
+  RotateCcw,
   Sun,
+  Trash2,
   X,
 } from "lucide-react";
 import { VISUAL_MODES } from "../lib/modes";
 import { isIdlePlayback } from "../lib/tauri";
 import type {
   AppSettings,
+  CacheStats,
   CameraAngle,
   CinematicIntensity,
   PlaybackState,
@@ -20,15 +24,25 @@ import type {
   ResolvedTheme,
 } from "../types/noirLyrics";
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 interface SettingsDrawerProps {
   open: boolean;
   settings: AppSettings;
+  cacheStats?: CacheStats | null;
   resolvedTheme: ResolvedTheme;
   playback: PlaybackState;
   capabilities: PlatformCapabilities | null;
   osReducedMotion: boolean;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onRefreshCacheStats?: () => Promise<void>;
+  onClearCache?: () => Promise<void>;
+  onResetAppData?: () => Promise<void>;
   onExportSyncTrace?: () => Promise<string>;
 }
 
@@ -47,15 +61,28 @@ const SHORTCUTS = [
 export function SettingsDrawer({
   open,
   settings,
+  cacheStats,
   resolvedTheme,
   playback,
   capabilities,
   osReducedMotion,
   onClose,
   onUpdateSettings,
+  onRefreshCacheStats,
+  onClearCache,
+  onResetAppData,
   onExportSyncTrace,
 }: SettingsDrawerProps) {
   const [traceNotice, setTraceNotice] = useState<string | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (open) {
+      setConfirmReset(false);
+      void onRefreshCacheStats?.();
+    }
+  }, [open, onRefreshCacheStats]);
   const isLight = resolvedTheme === "light";
   const panelStyle = isLight
     ? "border-black/10 bg-[#f8f5ee]/94 text-zinc-900"
@@ -464,6 +491,120 @@ export function SettingsDrawer({
                     className="h-4 w-4 accent-current"
                   />
                 </label>
+
+                <label className="flex cursor-pointer items-center justify-between">
+                  <div>
+                    <span className="block text-xs font-medium">
+                      Start with Windows
+                    </span>
+                    <span className={`text-[11px] ${mutedText}`}>
+                      Off by default · launches Noir-Lyrics when signing in
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.startWithWindows ?? false}
+                    onChange={(e) =>
+                      onUpdateSettings({ startWithWindows: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-current"
+                  />
+                </label>
+              </section>
+
+              {/* Storage, Bounded Cache & Privacy */}
+              <section className={`space-y-3 rounded-2xl border p-4 ${cardStyle}`}>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.14em] opacity-85">
+                    <Database className="h-3.5 w-3.5 text-[#C9A96A]" />
+                    Cache &amp; Privacy
+                  </span>
+                  <span className="font-time text-[11px] opacity-80">
+                    {cacheStats ? formatBytes(cacheStats.totalCacheBytes) : "—"}
+                  </span>
+                </div>
+
+                {cacheStats && (
+                  <div className={`grid grid-cols-2 gap-2 rounded-xl border border-current/10 bg-current/[0.03] px-3 py-2 text-[11px] ${mutedText}`}>
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider opacity-70">Lyrics (max 250 / 30d)</span>
+                      <span className="font-time font-medium text-current">
+                        {cacheStats.lyricsEntries} tracks · {formatBytes(cacheStats.lyricsBytes)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider opacity-70">Artwork (max 100 MB)</span>
+                      <span className="font-time font-medium text-current">
+                        {cacheStats.artworkEntries} items · {formatBytes(cacheStats.artworkBytes)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {onClearCache && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onClearCache().then(() =>
+                          setCacheNotice("Lyrics and artwork caches cleared.")
+                        );
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                        isLight
+                          ? "border-black/15 bg-black/[0.04] hover:bg-black/[0.08]"
+                          : "border-white/15 bg-white/[0.05] hover:bg-white/[0.1]"
+                      }`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Clear Cache
+                    </button>
+                  )}
+
+                  {onResetAppData && (
+                    !confirmReset ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmReset(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Reset App Data
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmReset(false);
+                            void onResetAppData().then(() =>
+                              setCacheNotice("All settings, caches & saved offsets reset.")
+                            );
+                          }}
+                          className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition hover:bg-rose-500"
+                        >
+                          Confirm Reset
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmReset(false)}
+                          className="rounded-lg border border-current/15 px-2 py-1.5 text-[11px] opacity-75 hover:opacity-100"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )
+                  )}
+                </div>
+
+                {cacheNotice && (
+                  <p className="text-[11px] text-[#C9A96A]">{cacheNotice}</p>
+                )}
+
+                <p className={`text-[11px] leading-relaxed ${mutedText}`}>
+                  Zero accounts, zero analytics, zero background telemetry. Only track metadata
+                  (title, artist, album, duration) is sent to lyric providers during lookups.
+                </p>
               </section>
 
               {/* Apple Music Exclusive Sync Status */}

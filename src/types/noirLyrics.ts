@@ -103,6 +103,17 @@ export interface AppSettings {
   fontScale: number;
   lyricOffsetMs: number;
   audioLatencyMs: number;
+  startWithWindows: boolean;
+  onboardingCompleted: boolean;
+}
+
+export interface CacheStats {
+  lyricsEntries: number;
+  lyricsBytes: number;
+  artworkEntries: number;
+  artworkBytes: number;
+  dbBytes: number;
+  totalCacheBytes: number;
 }
 
 export interface PlatformCapabilities {

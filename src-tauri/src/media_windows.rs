@@ -1,9 +1,12 @@
 use crate::models::{PlaybackPlayState, PlaybackState};
 #[cfg(any(target_os = "windows", test))]
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 #[cfg(any(target_os = "windows", test))]
 use std::time::{Duration, Instant};
+
+static WATCHER_STOP: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct SyncTraceRow {
@@ -766,8 +769,37 @@ mod imp {
         Mutex::new(None);
 
     const MAX_ARTWORK_CACHE_ENTRIES: usize = 24;
+    const MAX_ARTWORK_CACHE_BYTES: usize = 100 * 1024 * 1024;
     const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
     const MAX_THUMBNAIL_BYTES: u64 = 1024 * 1024;
+
+    pub fn artwork_cache_stats() -> (usize, u64) {
+        ARTWORK_CACHE
+            .lock()
+            .map(|guard| {
+                let bytes: u64 = guard.iter().map(|e| e.data_uri.0.len() as u64).sum();
+                (guard.len(), bytes)
+            })
+            .unwrap_or((0, 0))
+    }
+
+    pub fn clear_artwork_cache() {
+        if let Ok(mut guard) = ARTWORK_CACHE.lock() {
+            guard.clear();
+        }
+        if let Ok(mut inflight) = ARTWORK_INFLIGHT.lock() {
+            inflight.clear();
+        }
+    }
+
+    pub fn shutdown_media_watcher() {
+        super::WATCHER_STOP.store(true, super::Ordering::Relaxed);
+        if let Ok(wake) = WATCHER_WAKE_TX.lock() {
+            if let Some(tx) = wake.as_ref() {
+                let _ = tx.try_send(());
+            }
+        }
+    }
 
     pub async fn query_media() -> Result<Option<PlaybackState>, String> {
         tokio::task::spawn_blocking(query_media_sync)
@@ -1125,7 +1157,11 @@ mod imp {
                     Some((session.clone(), tok_m, tok_p, tok_t))
                 };
 
+                super::WATCHER_STOP.store(false, super::Ordering::Relaxed);
                 loop {
+                    if super::WATCHER_STOP.load(super::Ordering::Relaxed) {
+                        break;
+                    }
                     if manager_opt.is_none() {
                         if let Ok(mgr) = get_or_init_manager(true) {
                             let tx_cs = tx.clone();
@@ -1214,6 +1250,14 @@ mod imp {
                         .unwrap_or(350);
                     let _ = rx.recv_timeout(Duration::from_millis(wait_ms));
                     while rx.try_recv().is_ok() {}
+                    if super::WATCHER_STOP.load(super::Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                if let Some((old_s, tm, tp, tt)) = attached_session.take() {
+                    let _ = old_s.RemoveMediaPropertiesChanged(tm);
+                    let _ = old_s.RemovePlaybackInfoChanged(tp);
+                    let _ = old_s.RemoveTimelinePropertiesChanged(tt);
                 }
             });
     }
@@ -1273,8 +1317,16 @@ mod imp {
                                 && e.album == album_owned
                         }) {
                             guard.remove(pos);
-                        } else if guard.len() >= MAX_ARTWORK_CACHE_ENTRIES {
-                            guard.remove(0);
+                        }
+                        let new_bytes = data_uri.0.len();
+                        let mut total_bytes: usize =
+                            guard.iter().map(|e| e.data_uri.0.len()).sum();
+                        while !guard.is_empty()
+                            && (guard.len() >= MAX_ARTWORK_CACHE_ENTRIES
+                                || total_bytes.saturating_add(new_bytes) > MAX_ARTWORK_CACHE_BYTES)
+                        {
+                            let evicted = guard.remove(0);
+                            total_bytes = total_bytes.saturating_sub(evicted.data_uri.0.len());
                         }
                         guard.push(ArtworkCacheEntry {
                             title: title_owned,
@@ -1345,6 +1397,29 @@ mod imp {
         F: Fn(Option<PlaybackState>) + Send + Sync + 'static,
     {
     }
+
+    pub fn artwork_cache_stats() -> (usize, u64) {
+        (0, 0)
+    }
+
+    pub fn clear_artwork_cache() {}
+
+    pub fn shutdown_media_watcher() {}
+}
+
+/// Returns `(cached_entries, total_bytes)` for the bounded 100MB in-memory artwork cache.
+pub fn artwork_cache_stats() -> (usize, u64) {
+    imp::artwork_cache_stats()
+}
+
+/// Clears the in-memory artwork cache and inflight list.
+pub fn clear_artwork_cache() {
+    imp::clear_artwork_cache()
+}
+
+/// Signals the background GSMTC watcher thread to terminate cleanly at application shutdown.
+pub fn shutdown_media_watcher() {
+    imp::shutdown_media_watcher()
 }
 
 /// Queries specifically for an Apple Music Windows GSMTC session.

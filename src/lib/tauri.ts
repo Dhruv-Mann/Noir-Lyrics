@@ -4,6 +4,7 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { normalizeVisualMode } from "./modes";
 import type {
   AppSettings,
+  CacheStats,
   CameraAngle,
   CinematicIntensity,
   LyricsCandidate,
@@ -28,6 +29,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontScale: 1.0,
   lyricOffsetMs: 0,
   audioLatencyMs: 0,
+  startWithWindows: false,
+  onboardingCompleted: false,
 };
 
 export function isTauriRuntime(): boolean {
@@ -524,6 +527,45 @@ export async function markWindowReady(frontendReadyMs?: number): Promise<number>
   return invoke<number>("mark_window_ready", {
     frontendReadyMs: frontendReadyMs ?? null,
   });
+}
+
+export async function getCacheStats(): Promise<CacheStats> {
+  if (!isTauriRuntime()) {
+    return {
+      lyricsEntries: 0,
+      lyricsBytes: 0,
+      artworkEntries: 0,
+      artworkBytes: 0,
+      dbBytes: 0,
+      totalCacheBytes: 0,
+    };
+  }
+  return invoke<CacheStats>("get_cache_stats");
+}
+
+export async function clearCache(): Promise<CacheStats> {
+  if (!isTauriRuntime()) {
+    return getCacheStats();
+  }
+  return invoke<CacheStats>("clear_cache");
+}
+
+export async function resetAppData(): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    try {
+      localStorage.removeItem(PREVIEW_SETTINGS_KEY);
+      localStorage.removeItem(STUDIO_FX_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    return { ...DEFAULT_SETTINGS };
+  }
+  try {
+    localStorage.removeItem(STUDIO_FX_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  return invoke<AppSettings>("reset_app_data");
 }
 
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {

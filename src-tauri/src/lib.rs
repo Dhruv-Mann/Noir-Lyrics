@@ -7,7 +7,7 @@ mod models;
 mod storage;
 
 use models::{
-    unix_timestamp_ms, AppSettings, LyricsCandidate, LyricsResult, PlatformCapabilities,
+    unix_timestamp_ms, AppSettings, CacheStats, LyricsCandidate, LyricsResult, PlatformCapabilities,
     PlaybackPlayState, PlaybackSource, PlaybackState, WindowGeometry,
 };
 use reqwest::Client;
@@ -131,10 +131,121 @@ async fn save_settings(
     settings.audio_latency_ms = settings.audio_latency_ms.clamp(-1000, 1500);
 
     state.storage.save_settings(&settings)?;
+    if let Err(err) = set_windows_autostart(settings.start_with_windows) {
+        eprintln!("[NoirLyrics][STARTUP] Failed updating Windows Run registry: {err}");
+    }
     if let Ok(mut guard) = state.settings.write() {
         *guard = settings.clone();
     }
     Ok(settings)
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "NoirLyrics\0".encode_utf16().collect();
+
+    if !enabled {
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status.is_ok() {
+            let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+            let _ = unsafe { RegCloseKey(hkey) };
+        }
+        return Ok(());
+    }
+
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Failed resolving executable path: {e}"))?;
+    let exe_cmd = format!("\"{}\"\0", exe_path.display());
+    let wide_cmd: Vec<u16> = exe_cmd.encode_utf16().collect();
+    let byte_slice = unsafe {
+        std::slice::from_raw_parts(wide_cmd.as_ptr() as *const u8, wide_cmd.len() * 2)
+    };
+
+    let mut hkey = HKEY::default();
+    let status = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey) };
+    if status.is_err() {
+        return Err(format!("RegCreateKeyW failed: {:?}", status));
+    }
+    let res = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            0,
+            REG_SZ,
+            Some(byte_slice),
+        )
+    };
+    let _ = unsafe { RegCloseKey(hkey) };
+    if res.is_err() {
+        return Err(format!("RegSetValueExW failed: {:?}", res));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_windows_autostart(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+fn build_cache_stats(state: &AppState) -> Result<CacheStats, String> {
+    let (lyrics_entries, lyrics_bytes) = state.storage.get_lyrics_cache_stats()?;
+    let (artwork_entries, artwork_bytes) = media_windows::artwork_cache_stats();
+    let db_path = storage::db_path_in_dir(&state.app_data_dir);
+    let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    Ok(CacheStats {
+        lyrics_entries,
+        lyrics_bytes,
+        artwork_entries,
+        artwork_bytes,
+        db_bytes,
+        total_cache_bytes: artwork_bytes.saturating_add(db_bytes),
+    })
+}
+
+#[tauri::command]
+async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    build_cache_stats(&state)
+}
+
+#[tauri::command]
+async fn clear_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    state.storage.clear_lyrics_cache()?;
+    media_windows::clear_artwork_cache();
+    build_cache_stats(&state)
+}
+
+#[tauri::command]
+async fn reset_app_data(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    state.storage.reset_all_data()?;
+    media_windows::clear_artwork_cache();
+    let _ = set_windows_autostart(false);
+    let defaults = AppSettings::default();
+    if let Ok(mut guard) = state.settings.write() {
+        *guard = defaults.clone();
+    }
+    let _ = window.set_always_on_top(false);
+    Ok(defaults)
 }
 
 #[tauri::command]
@@ -343,24 +454,8 @@ fn idle_playback_state(
     }
 }
 
-fn current_install_stamp() -> String {
-    let build_stamp = option_env!("NOIR_LYRICS_BUILD_STAMP").unwrap_or("dev");
-    let (exe_size, exe_mtime_nanos) = std::env::current_exe()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .map(|meta| {
-            let size = meta.len();
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            (size, mtime)
-        })
-        .unwrap_or((0, 0));
-
-    format!("{build_stamp}:{exe_size}:{exe_mtime_nanos}")
+fn current_app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
 
 /// Validates that saved physical window geometry intersects a live monitor by at least 160x100px
@@ -451,10 +546,10 @@ pub fn run() {
             storage::migrate_legacy_appdata_if_needed(&app_data_dir);
             let db_path = storage::db_path_in_dir(&app_data_dir);
             let storage = Arc::new(Storage::new(db_path)?);
-            let install_stamp = current_install_stamp();
-            if let Ok(true) = storage.sync_install_stamp(&install_stamp) {
+            let version = current_app_version();
+            if let Ok(true) = storage.sync_app_version(version) {
                 eprintln!(
-                    "[NoirLyrics][STORAGE] New executable detected; cleared previous install lyrics cache & settings."
+                    "[NoirLyrics][STORAGE] App version {version} initialized; refreshed stale lyrics cache while preserving preferences."
                 );
             }
             let initial_settings = storage.load_settings()?;
@@ -581,14 +676,25 @@ pub fn run() {
             apply_lyrics_candidate,
             get_settings,
             save_settings,
+            get_cache_stats,
+            clear_cache,
+            reset_app_data,
             get_track_offset,
             save_track_offset,
             export_sync_trace,
             mark_window_ready,
             get_platform_capabilities,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Noir-Lyrics Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Noir-Lyrics Tauri application")
+        .run(|_app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                media_windows::shutdown_media_watcher();
+            }
+        });
 }
 
 #[cfg(test)]

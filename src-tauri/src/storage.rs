@@ -3,6 +3,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub const MAX_LYRICS_CACHE_ENTRIES: usize = 250;
+pub const LYRICS_CACHE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
 /// Thread-safe SQLite persistence layer for settings, lyrics cache, and install metadata.
 pub struct Storage {
     conn: Mutex<Connection>,
@@ -107,24 +110,32 @@ impl Storage {
         Ok(())
     }
 
-    /// Looks up cached lyrics by normalized `cache_key`.
+    /// Looks up non-expired cached lyrics by normalized `cache_key` (enforces 30-day TTL).
     pub fn get_cached_lyrics(&self, cache_key: &str) -> Result<Option<LyricsResult>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "Storage lock poisoned".to_string())?;
 
-        let raw: Option<String> = conn
+        let row_opt: Option<(String, i64)> = conn
             .query_row(
-                "SELECT payload_json FROM lyrics_cache WHERE cache_key = ?1",
+                "SELECT payload_json, updated_at FROM lyrics_cache WHERE cache_key = ?1",
                 params![cache_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|e| format!("Failed to query lyrics cache: {e}"))?;
 
-        match raw {
-            Some(json) => {
+        let min_valid_ts = unix_timestamp_secs().saturating_sub(LYRICS_CACHE_TTL_SECS);
+        match row_opt {
+            Some((json, updated_at)) => {
+                if updated_at < min_valid_ts {
+                    let _ = conn.execute(
+                        "DELETE FROM lyrics_cache WHERE cache_key = ?1",
+                        params![cache_key],
+                    );
+                    return Ok(None);
+                }
                 let mut result: LyricsResult = serde_json::from_str(&json)
                     .map_err(|e| format!("Failed to parse cached lyrics: {e}"))?;
                 result.from_cache = true;
@@ -134,13 +145,14 @@ impl Storage {
         }
     }
 
-    /// Stores a `LyricsResult` in SQLite `lyrics_cache`.
+    /// Stores a `LyricsResult` in SQLite `lyrics_cache` and enforces max count (250) + TTL (30 days).
     pub fn save_cached_lyrics(&self, cache_key: &str, result: &LyricsResult) -> Result<(), String> {
         let mut to_store = result.clone();
         to_store.from_cache = false;
         let json = serde_json::to_string(&to_store)
             .map_err(|e| format!("Failed to serialize cached lyrics: {e}"))?;
         let now = unix_timestamp_secs();
+        let min_valid_ts = now.saturating_sub(LYRICS_CACHE_TTL_SECS);
 
         let conn = self
             .conn
@@ -154,12 +166,16 @@ impl Storage {
         )
         .map_err(|e| format!("Failed to store lyrics cache: {e}"))?;
 
-        // Keep lyrics_cache bounded to 250 most-recent tracks to minimize disk/RAM footprint.
+        let _ = conn.execute(
+            "DELETE FROM lyrics_cache WHERE updated_at < ?1",
+            params![min_valid_ts],
+        );
+
         let _ = conn.execute(
             "DELETE FROM lyrics_cache WHERE cache_key IN (
-                SELECT cache_key FROM lyrics_cache ORDER BY updated_at DESC LIMIT -1 OFFSET 250
+                SELECT cache_key FROM lyrics_cache ORDER BY updated_at DESC LIMIT -1 OFFSET ?1
             )",
-            [],
+            params![MAX_LYRICS_CACHE_ENTRIES as i64],
         );
         Ok(())
     }
@@ -248,9 +264,68 @@ impl Storage {
         Ok(())
     }
 
-    /// Compares `stamp` against the persisted executable build/install stamp and clears stale
-    /// `lyrics_cache`, `settings`, and legacy tables whenever a different `.exe` build is launched.
-    pub fn sync_install_stamp(&self, stamp: &str) -> Result<bool, String> {
+    /// Returns `(entry_count, payload_bytes)` currently in `lyrics_cache` (after reaping TTL-expired rows).
+    pub fn get_lyrics_cache_stats(&self) -> Result<(usize, u64), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        let min_valid_ts = unix_timestamp_secs().saturating_sub(LYRICS_CACHE_TTL_SECS);
+        let _ = conn.execute(
+            "DELETE FROM lyrics_cache WHERE updated_at < ?1",
+            params![min_valid_ts],
+        );
+        let (cnt, bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0) FROM lyrics_cache",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("Failed to compute lyrics cache stats: {e}"))?;
+        Ok((cnt.max(0) as usize, bytes.max(0) as u64))
+    }
+
+    /// Clears only `lyrics_cache` without disturbing saved settings, window state, or per-song offsets.
+    pub fn clear_lyrics_cache(&self) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        conn.execute("DELETE FROM lyrics_cache", [])
+            .map_err(|e| format!("Failed to clear lyrics_cache: {e}"))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    /// Resets all user-mutable state (`lyrics_cache`, `track_offsets`, `settings`, `window_geometry`).
+    pub fn reset_all_data(&self) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Storage lock poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to start reset_all_data transaction: {e}"))?;
+        tx.execute("DELETE FROM lyrics_cache", [])
+            .map_err(|e| format!("Failed to clear lyrics_cache: {e}"))?;
+        tx.execute("DELETE FROM track_offsets", [])
+            .map_err(|e| format!("Failed to clear track_offsets: {e}"))?;
+        tx.execute("DELETE FROM settings", [])
+            .map_err(|e| format!("Failed to clear settings: {e}"))?;
+        tx.execute(
+            "DELETE FROM app_meta WHERE key IN ('window_geometry', 'install_stamp')",
+            [],
+        )
+        .map_err(|e| format!("Failed to clear app_meta keys: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit reset_all_data: {e}"))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        Ok(())
+    }
+
+    /// Keyed strictly on semantic `version` (`CARGO_PKG_VERSION`): clears stale `lyrics_cache`
+    /// only when the app semantic version changes, while preserving settings, window geometry, and track offsets.
+    pub fn sync_app_version(&self, version: &str) -> Result<bool, String> {
         let mut conn = self
             .conn
             .lock()
@@ -258,34 +333,34 @@ impl Storage {
 
         let existing: Option<String> = conn
             .query_row(
-                "SELECT value FROM app_meta WHERE key = 'install_stamp'",
+                "SELECT value FROM app_meta WHERE key = 'app_version'",
                 [],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| format!("Failed to query app_meta install_stamp: {e}"))?;
+            .map_err(|e| format!("Failed to query app_meta app_version: {e}"))?;
 
-        if existing.as_deref() == Some(stamp) {
+        if existing.as_deref() == Some(version) {
             return Ok(false);
         }
 
         let tx = conn
             .transaction()
-            .map_err(|e| format!("Failed to start install_stamp reset transaction: {e}"))?;
+            .map_err(|e| format!("Failed to start app_version migration transaction: {e}"))?;
         tx.execute("DELETE FROM lyrics_cache", [])
-            .map_err(|e| format!("Failed to clear lyrics_cache on new install: {e}"))?;
-        tx.execute("DELETE FROM settings", [])
-            .map_err(|e| format!("Failed to clear settings on new install: {e}"))?;
+            .map_err(|e| format!("Failed to clear lyrics_cache on version change: {e}"))?;
         tx.execute("DROP TABLE IF EXISTS spotify_tokens", [])
             .map_err(|e| format!("Failed to drop legacy spotify_tokens table: {e}"))?;
+        tx.execute("DELETE FROM app_meta WHERE key = 'install_stamp'", [])
+            .map_err(|e| format!("Failed to clean legacy install_stamp key: {e}"))?;
         tx.execute(
-            "INSERT INTO app_meta (key, value) VALUES ('install_stamp', ?1)
+            "INSERT INTO app_meta (key, value) VALUES ('app_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![stamp],
+            params![version],
         )
-        .map_err(|e| format!("Failed to persist install_stamp: {e}"))?;
+        .map_err(|e| format!("Failed to persist app_version: {e}"))?;
         tx.commit()
-            .map_err(|e| format!("Failed to commit install_stamp reset: {e}"))?;
+            .map_err(|e| format!("Failed to commit app_version migration: {e}"))?;
 
         Ok(true)
     }
@@ -462,10 +537,9 @@ mod tests {
     }
 
     #[test]
-    fn sync_install_stamp_clears_cache_only_when_stamp_changes() {
+    fn sync_app_version_clears_only_lyrics_cache_and_preserves_settings() {
         let storage = Storage::in_memory().expect("in-memory db");
 
-        // Seed pre-existing cached lyrics + custom settings + legacy spotify_tokens table.
         let old_lyrics = LyricsResult {
             status: LyricsStatus::Plain,
             source_name: "LRCLIB".to_string(),
@@ -486,78 +560,76 @@ mod tests {
         let mut old_settings = AppSettings::default();
         old_settings.lyric_offset_ms = -750;
         old_settings.font_scale = 1.4;
+        old_settings.onboarding_completed = true;
         storage
             .save_settings(&old_settings)
             .expect("seed old settings");
 
-        {
-            let conn = storage.conn.lock().expect("lock");
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS spotify_tokens (id INTEGER PRIMARY KEY)",
-                [],
-            )
-            .expect("seed legacy table");
-        }
-
-        // First launch of "build-a": detects no prior stamp -> resets stale cache, settings & legacy table.
+        // Version change clears stale lyrics cache while preserving user settings & track offsets.
         let reset_a = storage
-            .sync_install_stamp("build-a")
-            .expect("sync build-a first run");
+            .sync_app_version("1.0.0")
+            .expect("sync v1.0.0 first run");
         assert!(reset_a);
         assert!(storage
             .get_cached_lyrics("old artist::old track")
-            .expect("query old cache after reset")
+            .expect("query old cache after version migration")
             .is_none());
-        let reloaded_defaults = storage.load_settings().expect("load reset settings");
-        assert_eq!(reloaded_defaults.lyric_offset_ms, 0);
-        assert_eq!(reloaded_defaults.font_scale, 1.0);
+        let preserved = storage.load_settings().expect("load preserved settings");
+        assert_eq!(preserved.lyric_offset_ms, -750);
+        assert_eq!(preserved.font_scale, 1.4);
+        assert!(preserved.onboarding_completed);
 
-        {
-            let conn = storage.conn.lock().expect("lock");
-            let table_exists: Option<String> = conn
-                .query_row(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='spotify_tokens'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .expect("check sqlite_master");
-            assert!(table_exists.is_none());
-        }
-
-        // User builds new cache + settings during "build-a".
+        // Relaunching the same semantic version keeps cache intact.
         storage
             .save_cached_lyrics("new artist::new track", &old_lyrics)
-            .expect("cache on build-a");
-        storage
-            .save_settings(&old_settings)
-            .expect("save settings on build-a");
-
-        // Relaunching the same "build-a" preserves cache & settings.
-        let reset_a_again = storage
-            .sync_install_stamp("build-a")
-            .expect("sync build-a second run");
-        assert!(!reset_a_again);
+            .expect("cache on 1.0.0");
+        assert!(!storage.sync_app_version("1.0.0").expect("same version"));
         assert!(storage
             .get_cached_lyrics("new artist::new track")
-            .expect("query preserved cache")
+            .expect("preserved cache")
             .is_some());
-        let preserved_settings = storage.load_settings().expect("load preserved settings");
-        assert_eq!(preserved_settings.lyric_offset_ms, -750);
-        assert_eq!(preserved_settings.font_scale, 1.4);
 
-        // Launching newly installed "build-b" clears previous build's cache & settings.
-        let reset_b = storage
-            .sync_install_stamp("build-b")
-            .expect("sync build-b");
-        assert!(reset_b);
+        // Clear cache clears lyrics only; reset_all_data clears everything.
+        storage.clear_lyrics_cache().expect("clear lyrics cache");
+        assert_eq!(storage.get_lyrics_cache_stats().expect("stats").0, 0);
+        assert_eq!(storage.load_settings().expect("settings survive clear_cache").font_scale, 1.4);
+
+        storage.reset_all_data().expect("reset all");
+        assert_eq!(storage.load_settings().expect("defaults after reset").font_scale, 1.0);
+    }
+
+    #[test]
+    fn lyrics_cache_ttl_evicts_expired_rows() {
+        let storage = Storage::in_memory().expect("in-memory db");
+        let stale_ts = unix_timestamp_secs() - LYRICS_CACHE_TTL_SECS - 60;
+        let sample = LyricsResult {
+            status: LyricsStatus::Plain,
+            source_name: "LRCLIB".to_string(),
+            track_title: "Expired".to_string(),
+            artist_name: "Artist".to_string(),
+            synced_lines: vec![],
+            plain_lines: vec!["line".to_string()],
+            message: None,
+            from_cache: false,
+            matched_duration_ms: None,
+            duration_diff_ms: None,
+            low_confidence: false,
+        };
+        let json = serde_json::to_string(&sample).expect("serialize");
+        {
+            let conn = storage.conn.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO lyrics_cache (cache_key, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                params!["artist::expired", json, stale_ts],
+            )
+            .expect("insert expired row");
+        }
+
         assert!(storage
-            .get_cached_lyrics("new artist::new track")
-            .expect("query cleared cache on build-b")
+            .get_cached_lyrics("artist::expired")
+            .expect("ttl check")
             .is_none());
-        let reset_settings_b = storage.load_settings().expect("load settings on build-b");
-        assert_eq!(reset_settings_b.lyric_offset_ms, 0);
-        assert_eq!(reset_settings_b.font_scale, 1.0);
+        assert_eq!(storage.get_lyrics_cache_stats().expect("reaped").0, 0);
     }
 
     #[test]

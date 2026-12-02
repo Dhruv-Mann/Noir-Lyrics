@@ -50,6 +50,7 @@ export function App() {
     lyrics,
     lyricsLoading,
     settings,
+    cacheStats,
     resolvedTheme,
     palette,
     capabilities,
@@ -64,6 +65,9 @@ export function App() {
     osReducedMotion,
     effectiveReducedMotion,
     updateSettings,
+    refreshCacheStats,
+    clearAppCache,
+    resetAllAppData,
     exportSyncTraceLog,
     setVisualMode,
     toggleCameraAngle,
@@ -430,12 +434,16 @@ export function App() {
       <SettingsDrawer
         open={settingsOpen}
         settings={settings}
+        cacheStats={cacheStats}
         resolvedTheme={resolvedTheme}
         playback={playback}
         capabilities={capabilities}
         osReducedMotion={osReducedMotion}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={updateSettings}
+        onRefreshCacheStats={refreshCacheStats}
+        onClearCache={clearAppCache}
+        onResetAppData={resetAllAppData}
         onExportSyncTrace={exportSyncTraceLog}
       />
     </div>

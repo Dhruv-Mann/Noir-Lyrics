@@ -99,7 +99,12 @@ function colorDistance(
   return Math.sqrt(dr * dr + dg * dg + db * db);
 }
 
+const MAX_PALETTE_CACHE_ENTRIES = 40;
 const paletteCache = new Map<string, ColorPalette>();
+
+export function clearPaletteCache(): void {
+  paletteCache.clear();
+}
 
 /**
  * Extracts dominant, accent, and glow RGB colors from an image URL or data URI
@@ -220,6 +225,12 @@ export async function extractPaletteFromArtwork(
         ];
 
         const result: ColorPalette = { dominant, accent, glow };
+        if (paletteCache.size >= MAX_PALETTE_CACHE_ENTRIES) {
+          const oldestKey = paletteCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            paletteCache.delete(oldestKey);
+          }
+        }
         paletteCache.set(artworkUrl, result);
         resolve(result);
       } catch {

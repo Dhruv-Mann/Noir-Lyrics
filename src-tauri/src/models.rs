@@ -183,6 +183,10 @@ pub struct AppSettings {
     pub lyric_offset_ms: i64,
     #[serde(default)]
     pub audio_latency_ms: i64,
+    #[serde(default)]
+    pub start_with_windows: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 fn default_visual_mode() -> String {
@@ -217,8 +221,22 @@ impl Default for AppSettings {
             visual_effects_enabled: default_visual_effects_enabled(),
             lyric_offset_ms: 0,
             audio_latency_ms: 0,
+            start_with_windows: false,
+            onboarding_completed: false,
         }
     }
+}
+
+/// Bounded storage & memory cache metrics displayed in Settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub lyrics_entries: usize,
+    pub lyrics_bytes: u64,
+    pub artwork_entries: usize,
+    pub artwork_bytes: u64,
+    pub db_bytes: u64,
+    pub total_cache_bytes: u64,
 }
 
 /// Persisted window geometry (physical pixels) validated against live monitors on startup.

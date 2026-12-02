@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  clearPaletteCache,
   DEFAULT_PALETTE,
   extractPaletteFromArtwork,
   rgbTupleString,
@@ -8,10 +9,12 @@ import { samplePlaybackClockMs } from "../lib/lyricSync";
 import { normalizeVisualMode, VISUAL_MODES } from "../lib/modes";
 import {
   applyLyricsCandidate,
+  clearCache,
   DEFAULT_SETTINGS,
   exportSyncTrace,
   fetchLyrics,
   getArtworkSrc,
+  getCacheStats,
   getPlaybackState,
   getPlatformCapabilities,
   getSettings,
@@ -26,6 +29,7 @@ import {
   listenWindowFocusChanged,
   listenWindowResized,
   markWindowReady,
+  resetAppData,
   saveSettings,
   saveTrackOffset,
   setWindowAlwaysOnTop,
@@ -34,6 +38,7 @@ import {
 } from "../lib/tauri";
 import type {
   AppSettings,
+  CacheStats,
   ColorPalette,
   LyricsCandidate,
   LyricsResult,
@@ -62,6 +67,7 @@ export interface NoirLyricsSession {
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
   settings: AppSettings;
+  cacheStats: CacheStats | null;
   resolvedTheme: ResolvedTheme;
   palette: ColorPalette;
   capabilities: PlatformCapabilities | null;
@@ -76,6 +82,9 @@ export interface NoirLyricsSession {
   osReducedMotion: boolean;
   effectiveReducedMotion: boolean;
   updateSettings: (patch: Partial<AppSettings>) => void;
+  refreshCacheStats: () => Promise<void>;
+  clearAppCache: () => Promise<void>;
+  resetAllAppData: () => Promise<void>;
   adjustLyricOffset: (deltaMs: number) => void;
   resetTrackOffset: () => void;
   exportSyncTraceLog: () => Promise<string>;
@@ -117,6 +126,7 @@ export function useNoirLyricsSession(): NoirLyricsSession {
   const trackOffsetRef = useRef<number>(0);
   trackOffsetRef.current = trackOffsetMs;
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [palette, setPalette] = useState<ColorPalette>(DEFAULT_PALETTE);
   const [capabilities, setCapabilities] = useState<PlatformCapabilities | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
@@ -830,6 +840,40 @@ export function useNoirLyricsSession(): NoirLyricsSession {
     });
   }, []);
 
+  const refreshCacheStats = useCallback(async () => {
+    try {
+      const stats = await getCacheStats();
+      setCacheStats(stats);
+    } catch {
+      // Ignore stats query errors
+    }
+  }, []);
+
+  const clearAppCache = useCallback(async () => {
+    try {
+      clearPaletteCache();
+      const stats = await clearCache();
+      setCacheStats(stats);
+    } catch {
+      // Ignore clear errors
+    }
+  }, []);
+
+  const resetAllAppData = useCallback(async () => {
+    try {
+      clearPaletteCache();
+      const fresh = await resetAppData();
+      setSettings(fresh);
+      setTrackOffsetMs(0);
+      loadedTrackKeyRef.current = "";
+      inFlightTrackMetaRef.current = "";
+      const stats = await getCacheStats();
+      setCacheStats(stats);
+    } catch {
+      // Ignore reset errors
+    }
+  }, []);
+
   const persistCurrentTrackOffset = useCallback((nextOffset: number) => {
     const clamped = Math.max(-10000, Math.min(10000, nextOffset));
     setTrackOffsetMs(clamped);
@@ -1044,6 +1088,7 @@ export function useNoirLyricsSession(): NoirLyricsSession {
       lyrics,
       lyricsLoading,
       settings,
+      cacheStats,
       resolvedTheme,
       palette,
       capabilities,
@@ -1058,6 +1103,9 @@ export function useNoirLyricsSession(): NoirLyricsSession {
       osReducedMotion,
       effectiveReducedMotion,
       updateSettings,
+      refreshCacheStats,
+      clearAppCache,
+      resetAllAppData,
       adjustLyricOffset,
       resetTrackOffset,
       exportSyncTraceLog,
@@ -1081,6 +1129,7 @@ export function useNoirLyricsSession(): NoirLyricsSession {
       lyrics,
       lyricsLoading,
       settings,
+      cacheStats,
       resolvedTheme,
       palette,
       capabilities,
@@ -1093,6 +1142,9 @@ export function useNoirLyricsSession(): NoirLyricsSession {
       osReducedMotion,
       effectiveReducedMotion,
       updateSettings,
+      refreshCacheStats,
+      clearAppCache,
+      resetAllAppData,
       adjustLyricOffset,
       resetTrackOffset,
       exportSyncTraceLog,
