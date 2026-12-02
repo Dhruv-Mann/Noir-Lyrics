@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { ExternalLink, ShieldCheck, X } from "lucide-react";
 import { useEffect } from "react";
+import { openExternalUrl } from "../lib/tauri";
 
 interface AboutModalProps {
   open: boolean;
@@ -94,24 +95,14 @@ export function AboutModal({ open, onClose }: AboutModalProps) {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <a
-                  href="https://github.com/Dhruv-Mann/Noir-Lyrics"
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl("https://github.com/Dhruv-Mann/Noir-Lyrics")}
                   className="inline-flex items-center gap-1.5 rounded-full border border-[#F2EDE4]/15 px-3 py-1.5 text-[11px] font-medium text-[#F2EDE4] transition hover:border-[#C9A96A]/50 hover:text-[#C9A96A]"
                 >
                   Website &amp; Source
                   <ExternalLink className="h-3 w-3" />
-                </a>
-                <a
-                  href="https://github.com/Dhruv-Mann/Noir-Lyrics/issues"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#F2EDE4]/15 px-3 py-1.5 text-[11px] font-medium text-[#F2EDE4] transition hover:border-[#C9A96A]/50 hover:text-[#C9A96A]"
-                >
-                  Report an Issue
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                </button>
               </div>
             </div>
           </motion.div>

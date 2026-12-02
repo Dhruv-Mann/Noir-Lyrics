@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { normalizeVisualMode } from "./modes";
 import type {
   AppSettings,
@@ -525,6 +526,14 @@ export async function openLogsFolder(): Promise<string> {
     return "Unavailable in browser preview (desktop runtime only)";
   }
   return invoke<string>("open_logs_folder");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await openUrl(url);
 }
 
 export async function markWindowReady(frontendReadyMs?: number): Promise<number> {
